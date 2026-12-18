@@ -1647,6 +1647,30 @@ class MainWindow(QMainWindow):
         row.addWidget(self.pair_btn)
         row.addStretch(1)
         status_card.layout().addLayout(row)
+        # Address shown three ways, clearly labelled, each copyable:
+        # IP only, Port only, and the combined IP:port the phone app
+        # also accepts pasted whole into its first box.
+        self.addr_ip = label("—", "h2")
+        self.addr_port = label("—", "h2")
+        self.addr_combined = label("—", "h2")
+        for caption, value in (
+                ("PC IP address (phone app, first box)", self.addr_ip),
+                ("Port (phone app, second box)", self.addr_port),
+                ("Full address (paste whole into first box)", self.addr_combined)):
+            addr_row = QHBoxLayout()
+            addr_row.addWidget(label(caption, "muted"), 2)
+            value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            addr_row.addWidget(value, 2)
+            copy_btn = QPushButton("📋 Copy")
+            copy_btn.setProperty("class", "ghost")
+            copy_btn.clicked.connect(
+                lambda _=False, v=value: self.copy_text(v.text()))
+            addr_row.addWidget(copy_btn)
+            status_card.layout().addLayout(addr_row)
+        self.pair_code_label = label("", "h2")
+        self.pair_code_label.setStyleSheet(
+            "font-size:34px;font-weight:900;letter-spacing:6px;")
+        status_card.layout().addWidget(self.pair_code_label)
         self.pair_label = label(
             "Pairing: turn the server on, tap Show Pairing Code, then enter the "
             "6-digit code in the WinCare Pro Android app within 5 minutes. "
@@ -1793,21 +1817,32 @@ class MainWindow(QMainWindow):
         self.refresh_mobile()
         self.refresh_dashboard()
 
+    def copy_text(self, text: str):
+        QApplication.clipboard().setText(text)
+        self.pair_label.setText(f"Copied: {text}")
+
     def show_pairing_code(self):
         if not self.server.running:
             self.toggle_server()
             if not self.server.running:
                 return
         code = self.server.pairing.new_code()
+        self.refresh_mobile()
+        self.pair_code_label.setText(f"🔢 {code}")
         self.pair_label.setText(
-            f"Pairing code:  {code}   (valid 5 minutes, one use)\n"
-            f"In the Android app enter PC address {lan_ip()}  •  port {self.server.port}  •  code {code}")
-        self.pair_label.setStyleSheet("font-size:17px;font-weight:800;")
+            "Pairing code above (valid 5 minutes, one use). In the Android app "
+            f"enter PC IP {lan_ip()}  •  Port {self.server.port}  •  code {code} — "
+            f"or paste the full address {lan_ip()}:{self.server.port} "
+            "into the first box.")
 
     def refresh_mobile(self):
         self.mobile_status.setText(
             f"● Connected-ready: {lan_ip()}:{self.server.port}"
             if self.server.running else "Server is off.")
+        if hasattr(self, "addr_ip"):
+            self.addr_ip.setText(lan_ip())
+            self.addr_port.setText(str(self.server.port))
+            self.addr_combined.setText(f"{lan_ip()}:{self.server.port}")
         self.server_btn.setText(
             "⏹ Turn Off Mobile Control" if self.server.running
             else "▶ Turn On Mobile Control")

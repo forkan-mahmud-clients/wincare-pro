@@ -118,6 +118,9 @@ class MainActivity : Activity() {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         host = prefs.getString("host", "") ?: ""
         port = prefs.getInt("port", 8765)
+        // Heal any saved "host:port" value from older builds.
+        (HostParser.parse(host, port.toString()) as? HostParser.Result.Ok)
+            ?.parsed?.let { host = it.host; port = it.port }
         token = prefs.getString("token", "") ?: ""
         showDesktop()
         startClock()
@@ -260,10 +263,11 @@ class MainActivity : Activity() {
         c.addView(text("Pair with your PC", 19f, true))
         c.addView(text("Open WinCare Pro on your Windows PC, turn on Mobile Control, " +
             "then enter the PC address and the 6-digit pairing code shown there. " +
+            "You can paste the whole address (e.g. 192.168.1.10:8765) in the first box. " +
             "Phone and PC must be on the same Wi-Fi.", 14f, false, MUTED), lp(top = 6, bottom = 12))
         if (message != null) c.addView(text(message, 14f, true, Color.parseColor("#FCA5A5")), lp(bottom = 10))
 
-        val hostField = field("PC IP / host  e.g. 192.168.1.10", host,
+        val hostField = field("PC IP / host  e.g. 192.168.1.10 or 192.168.1.10:8765", host,
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         val portField = field("Port", port.toString(), InputType.TYPE_CLASS_NUMBER)
         val codeField = field("6-digit pairing code", "", InputType.TYPE_CLASS_NUMBER)
@@ -277,15 +281,22 @@ class MainActivity : Activity() {
 
         val status = text("", 14f, false, MUTED)
         val pairBtn = button("Pair & Connect", GREEN) {
-            val h = cleanHost(hostField.text.toString())
-            val p = portField.text.toString().trim().toIntOrNull() ?: 8765
+            // Accepts "192.168.1.10", "192.168.1.10:8765",
+            // "http://192.168.1.10:8765/" etc. A :port in the host box
+            // wins and is synced into the Port box.
+            val parsed = HostParser.parse(
+                hostField.text.toString(), portField.text.toString())
             val code = codeField.text.toString().trim()
             val name = nameField.text.toString().trim().ifEmpty { "Android phone" }
             when {
-                h.isEmpty() -> status.text = "Enter the PC IP / host first."
+                parsed is HostParser.Result.Error -> status.text = parsed.message
                 code.length != 6 || !code.all { it.isDigit() } ->
                     status.text = "Pairing code must be exactly 6 digits."
                 else -> {
+                    val h = (parsed as HostParser.Result.Ok).parsed.host
+                    val p = parsed.parsed.port
+                    hostField.setText(h)
+                    portField.setText(p.toString())
                     status.text = "Pairing with $h:$p …"
                     ioExec.execute {
                         try {
@@ -293,7 +304,12 @@ class MainActivity : Activity() {
                             val (codeHttp, resp) = http("POST", h, p, "/api/pair", body.toString(), null)
                             if (codeHttp == 200) {
                                 val tok = JSONObject(resp).optString("token")
-                                if (tok.isEmpty()) throw Exception("PC did not return a token.")
+                                if (tok.isEmpty()) {
+                                    ui.post { status.text =
+                                        "PC থেকে সাড়া পাওয়া যায়নি। আবার চেষ্টা করুন। " +
+                                        "(The PC did not complete pairing. Please try again.)" }
+                                    return@execute
+                                }
                                 host = h; port = p; token = tok
                                 prefs.edit().putString("host", h).putInt("port", p)
                                     .putString("token", tok).putString("device_name", name).apply()
@@ -304,8 +320,12 @@ class MainActivity : Activity() {
                                     if (err.isNotEmpty()) ": $err" else ". Check the code and try again." }
                             }
                         } catch (e: Exception) {
-                            ui.post { status.text = "Could not reach PC: ${e.message ?: e.javaClass.simpleName}. " +
-                                "Check IP, port, same Wi-Fi, and that Mobile Control is on." }
+                            // Friendly message only — never raw exception text.
+                            ui.post { status.text =
+                                "PC-তে পৌঁছানো যাচ্ছে না। PC আর মোবাইল একই Wi-Fi-তে আছে কিনা, " +
+                                "PC-তে Mobile Control চালু আছে কিনা, আর IP ঠিক আছে কিনা দেখুন। " +
+                                "(Could not reach the PC. Check both are on the same Wi-Fi, " +
+                                "Mobile Control is on, and the IP is correct.)" }
                         }
                     }
                 }
@@ -315,21 +335,20 @@ class MainActivity : Activity() {
         c.addView(status)
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.0 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.1.3 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
 
-    private fun cleanHost(raw: String): String =
-        raw.trim().removePrefix("http://").removePrefix("https://").trimEnd('/').substringBefore('/')
+    private fun urlHost(h: String): String = if (h.contains(':')) "[$h]" else h
 
-    private fun base(): String = "http://$host:$port"
+    private fun base(): String = "http://${urlHost(host)}:$port"
 
     // ---------- HTTP ----------
     /** Returns (statusCode, body). Throws on network failure. */
     private fun http(method: String, h: String, p: Int, path: String,
                      jsonBody: String?, bearer: String?): Pair<Int, String> {
-        val conn = URL("http://$h:$p$path").openConnection() as HttpURLConnection
+        val conn = URL("http://${urlHost(h)}:$p$path").openConnection() as HttpURLConnection
         conn.requestMethod = method
         conn.connectTimeout = 5000
         conn.readTimeout = 8000
@@ -509,7 +528,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.0 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.1.3 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -1529,7 +1548,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.1.0", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.1.3", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -1631,7 +1650,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.1.0 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.1.3 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }

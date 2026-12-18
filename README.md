@@ -42,6 +42,9 @@ downloads and uses all features free.
 - **Mobile Control** — control the PC from the Android app on home Wi-Fi:
   live screen, tap/hold/drag/two-finger scroll, keyboard, power, apps.
   Pairing uses a 6-digit one-time code; each phone gets a revocable token.
+  The PC page shows IP, Port and the full IP:port address separately with
+  copy buttons; the phone accepts the full address pasted whole, with or
+  without http:// and trailing slash.
   No password, no public tunnel, no link file.
 - **Send Files (phone ⇄ PC)** — two-way file transfer when the phone is
   paired: pick any files in the Android app (Send Files icon) and they land
@@ -79,9 +82,9 @@ python3 -m unittest discover -s tests -v
 ## Build
 - Windows: GitHub Actions `windows-latest` runs tests, builds the app with
   PyInstaller (PySide6 GUI), smoke-tests it, and compiles the Inno Setup
-  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.1.2.exe`.
+  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.1.3.exe`.
 - Android: `android/build.sh` (aapt2 → kotlinc → d8 → zipalign →
-  apksigner) → `WinCare Pro Mobile 0.1.2.apk`, release-signed with the
+  apksigner) → `WinCare Pro Mobile 0.1.3.apk`, release-signed with the
   keystore kept outside this public repo. CI compile-checks Android only.
 
 Design: `DESIGN_SPEC.md` + `design/`. Product plan: `PRODUCT_BLUEPRINT.md`.

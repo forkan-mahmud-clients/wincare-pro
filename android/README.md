@@ -5,7 +5,7 @@ No license, no activation, no paid plan — all features unlocked for everyone.
 Pairing security stays: the phone pairs with the PC using the 6-digit code
 shown on the PC, and every request after that carries the pairing token.
 
-- Package: `com.dgrowth.wincarepro` · versionName 0.1.2 · versionCode 4
+- Package: `com.dgrowth.wincarepro` · versionName 0.1.3 · versionCode 5
 - minSdk 26, targetSdk 34, native Kotlin, single Activity, no AndroidX.
 - Dark navy (#071633) / royal blue cards / green (#22C55E) accents.
 - Home is a Windows-style desktop (in-app launcher feel only — it does NOT
@@ -20,7 +20,9 @@ shown on the PC, and every request after that carries the pairing token.
   connect-first panel — never fake data. Mobile Control opens the live PC
   screen full-screen (~6 fps, tap / long-press right-click / drag /
   two-finger scroll, keyboard, launchers, running apps, power, disconnect);
-  if not paired it shows the pairing form (PC IP/host + port, default 8765,
+  if not paired it shows the pairing form (PC IP/host + port, default 8765;
+  the host box also accepts a pasted full address like 192.168.1.10:8765 or
+  http://192.168.1.10:8765/ — a :port there wins and syncs the Port box,
   6-digit code, device name) as a window over the desktop. About is reachable
   from the desktop, Start menu, pairing and control screens. All icons are
   original — no Microsoft artwork or logos.
@@ -48,7 +50,7 @@ passwords live **outside this repo** and must never be committed — this repo
 is public. Without that file the script falls back to a throwaway debug key
 and says so loudly.
 
-Output: `build/WinCare-Pro-0.1.2.apk`.
+Output: `build/WinCare-Pro-0.1.3.apk`.
 
 ## Server API (LAN HTTP, port 8765, JSON)
 
