@@ -374,7 +374,7 @@ class MainWindow(QMainWindow):
         promo.setMinimumHeight(160)
         promo.layout().addWidget(label("🚀 Keep Your PC in Top Shape!"))
         promo.layout().addWidget(label("WinCare Pro is free for everyone.", "muted"))
-        free = QPushButton("✓ Free for everyone")
+        free = QPushButton("✓ Free")
         free.setProperty("class", "green")
         free.clicked.connect(lambda: self.show_page(9))
         promo.layout().addWidget(free)
