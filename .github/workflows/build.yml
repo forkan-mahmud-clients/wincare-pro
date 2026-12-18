@@ -1,5 +1,8 @@
 name: Build WinCare Pro
 
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
   push:
@@ -51,6 +54,17 @@ jobs:
           path: release/WinCare Pro 0.1.0.exe
           retention-days: 14
 
+      - name: Publish installer to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view v0.1.0 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create v0.1.0 --title "WinCare Pro 0.1.0" --notes "WinCare Pro 0.1.0 - Clean, Optimize, Control. Free for everyone."
+          }
+          gh release upload v0.1.0 "release/WinCare Pro 0.1.0.exe" --clobber
+
   android-compile-check:
     # Compile-check only. The release APK is signed locally with the
     # dedicated keystore kept outside this public repo, so CI must never
@@ -76,4 +90,4 @@ jobs:
           JAVA_HOME: ${{ env.JAVA_HOME }}
         run: |
           cd android
-          ./build.sh
+          bash build.sh
