@@ -1,0 +1,79 @@
+name: Build WinCare Pro
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build Windows app (PyInstaller)
+        run: >
+          pyinstaller --noconfirm --windowed --name "WinCare Pro"
+          --paths src --add-data "assets;assets" app_entry.py
+
+      - name: Smoke test executable
+        shell: pwsh
+        run: |
+          $p = Start-Process "dist/WinCare Pro/WinCare Pro.exe" -ArgumentList "--version" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "smoke test failed: $($p.ExitCode)" }
+          $p = Start-Process "dist/WinCare Pro/WinCare Pro.exe" -ArgumentList "health" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "health smoke test failed: $($p.ExitCode)" }
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\WinCarePro.iss
+          if (-not (Test-Path "release\WinCare Pro 0.1.0.exe")) { throw "installer missing" }
+          Get-FileHash "release\WinCare Pro 0.1.0.exe" -Algorithm SHA256
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinCare-Pro-0.1.0-Installer
+          path: release/WinCare Pro 0.1.0.exe
+          retention-days: 14
+
+  android-compile-check:
+    # Compile-check only. The release APK is signed locally with the
+    # dedicated keystore kept outside this public repo, so CI must never
+    # produce a differently-signed APK for users.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android SDK packages + Kotlin
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" "build-tools;34.0.0" > /dev/null
+          curl -sL -o /tmp/kotlin.zip \
+            https://github.com/JetBrains/kotlin/releases/download/v1.9.24/kotlin-compiler-1.9.24.zip
+          unzip -q /tmp/kotlin.zip -d /tmp
+          test -x /tmp/kotlinc/bin/kotlinc
+      - name: Build APK (debug-signed compile check)
+        env:
+          ANDROID_SDK: ${{ env.ANDROID_HOME }}
+          JAVA_HOME: ${{ env.JAVA_HOME }}
+        run: |
+          cd android
+          ./build.sh
