@@ -7,6 +7,8 @@
 # passwords live OUTSIDE this repo and must never be committed (public repo).
 # Same package + same signing key every release => install-over-old keeps data.
 set -euo pipefail
+# Surface the failing command as a CI annotation (visible without log access).
+trap 'echo "::error::build.sh line $LINENO failed: $BASH_COMMAND"' ERR
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SDK="${ANDROID_SDK:-${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}}"
 if [ -z "$SDK" ] || [ ! -d "$SDK/build-tools" ]; then
