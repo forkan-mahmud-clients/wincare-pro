@@ -8,15 +8,27 @@
 # Same package + same signing key every release => install-over-old keeps data.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SDK="${ANDROID_SDK:-${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/workspace/android-sdk}}}"
+SDK="${ANDROID_SDK:-${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}}"
+if [ -z "$SDK" ] || [ ! -d "$SDK/build-tools" ]; then
+  for cand in "$HOME/workspace/android-sdk" /usr/local/lib/android/sdk \
+              "$HOME/Android/Sdk" /opt/android-sdk; do
+    if [ -d "$cand/build-tools" ]; then SDK="$cand"; break; fi
+  done
+fi
+[ -d "$SDK/build-tools" ] || { echo "Android SDK not found (SDK='$SDK')"; exit 1; }
+echo "Android SDK: $SDK"
 # Prefer a bundled JDK next to a local SDK; on CI keep setup-java's JAVA_HOME.
 if [ -x "$SDK/jdk/bin/java" ]; then export JAVA_HOME="$SDK/jdk"; fi
 [ -n "${JAVA_HOME:-}" ] && export PATH="$JAVA_HOME/bin:$PATH"
 BT="$SDK/build-tools/34.0.0"
-[ -x "$BT/aapt2" ] || BT="$(ls -d "$SDK"/build-tools/*/ 2>/dev/null | sort -V | tail -1)"
+[ -x "$BT/aapt2" ] || BT="$(ls -d "$SDK"/build-tools/*/ 2>/dev/null | sort -V | tail -1 || true)"
 BT="${BT%/}"
+[ -x "$BT/aapt2" ] || { echo "aapt2 not found under $SDK/build-tools"; exit 1; }
 AJAR="$SDK/platforms/android-34/android.jar"
-[ -f "$AJAR" ] || AJAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)"
+[ -f "$AJAR" ] || AJAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1 || true)"
+[ -f "$AJAR" ] || { echo "android.jar not found under $SDK/platforms"; exit 1; }
+echo "Build tools: $BT"
+echo "Platform jar: $AJAR"
 APP="$HERE/app/src/main"
 OUT="$HERE/build"
 VERSION_NAME="0.1.0"
