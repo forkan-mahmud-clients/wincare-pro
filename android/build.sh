@@ -8,11 +8,15 @@
 # Same package + same signing key every release => install-over-old keeps data.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SDK="${ANDROID_SDK:-$HOME/workspace/android-sdk}"
-export JAVA_HOME="${JAVA_HOME:-$SDK/jdk}"
-export PATH="$JAVA_HOME/bin:$PATH"
+SDK="${ANDROID_SDK:-${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/workspace/android-sdk}}}"
+# Prefer a bundled JDK next to a local SDK; on CI keep setup-java's JAVA_HOME.
+if [ -x "$SDK/jdk/bin/java" ]; then export JAVA_HOME="$SDK/jdk"; fi
+[ -n "${JAVA_HOME:-}" ] && export PATH="$JAVA_HOME/bin:$PATH"
 BT="$SDK/build-tools/34.0.0"
+[ -x "$BT/aapt2" ] || BT="$(ls -d "$SDK"/build-tools/*/ 2>/dev/null | sort -V | tail -1)"
+BT="${BT%/}"
 AJAR="$SDK/platforms/android-34/android.jar"
+[ -f "$AJAR" ] || AJAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)"
 APP="$HERE/app/src/main"
 OUT="$HERE/build"
 VERSION_NAME="0.1.0"
@@ -20,6 +24,15 @@ VERSION_CODE=2
 
 KOTLINC="${KOTLINC:-$(command -v kotlinc || true)}"
 [ -z "$KOTLINC" ] && [ -x /tmp/kotlinc/bin/kotlinc ] && KOTLINC=/tmp/kotlinc/bin/kotlinc
+if [ -z "$KOTLINC" ]; then
+  # CI runners have no kotlinc: fetch the standalone compiler once.
+  echo "kotlinc not found; downloading Kotlin compiler to /tmp ..."
+  curl -fsSL -o /tmp/kotlin-compiler.zip \
+    https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip
+  (cd /tmp && unzip -q -o kotlin-compiler.zip && mv -f kotlinc kotlinc-dl 2>/dev/null || true)
+  [ -x /tmp/kotlinc-dl/bin/kotlinc ] && KOTLINC=/tmp/kotlinc-dl/bin/kotlinc
+  [ -z "$KOTLINC" ] && [ -x /tmp/kotlinc/bin/kotlinc ] && KOTLINC=/tmp/kotlinc/bin/kotlinc
+fi
 [ -n "$KOTLINC" ] || { echo "kotlinc not found (set KOTLINC)"; exit 1; }
 KOTLIN_HOME="$(dirname "$(dirname "$KOTLINC")")"
 STDLIB="$KOTLIN_HOME/lib/kotlin-stdlib.jar"
