@@ -1,0 +1,34 @@
+# Public repo: never commit secrets, personal data or build output.
+__pycache__/
+*.pyc
+build/
+dist/
+release/
+*.spec
+*.exe
+*.apk
+*.aab
+# Secrets / signing / personal config
+*.jks
+*.keystore
+keystore.properties
+config.json
+devices.json
+settings.json
+last-run.txt
+activity.log
+*.muse-github-snapshot-sync.json
+# Original personal scripts stay local, never pushed to the public repo
+original-pc-tools/
+original-scripts/
+pc-tools-location.png
+
+# Personal audit notes stay local
+SCRIPT_AUDIT.md
+FULL_SCRIPT_AUDIT.md
+android/build/
+# About photo source of truth is assets/forkan.jpg.b64 (text); decoded
+# JPGs are build artifacts and stay out of the repo.
+assets/forkan.jpg
+android/app/src/main/res/drawable-nodpi/forkan.jpg
+design/

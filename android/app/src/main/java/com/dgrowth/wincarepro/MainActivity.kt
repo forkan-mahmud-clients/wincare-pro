@@ -1,0 +1,1638 @@
+package com.dgrowth.wincarepro
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ContentValues
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.text.InputType
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * WinCare Pro Android companion (free for everyone, no license/activation).
+ * Pairs with the WinCare Pro Windows LAN remote server (default port 8765).
+ * Host/token/settings live in app-private SharedPreferences, so installing a
+ * newer APK over the old one (same package + same signing key) keeps them.
+ */
+class MainActivity : Activity() {
+
+    companion object {
+        private val NAVY = Color.parseColor("#071633")
+        private val CARD = Color.parseColor("#10265C")
+        private val CARD2 = Color.parseColor("#16307A")
+        private val BLUE = Color.parseColor("#2563EB")
+        private val GREEN = Color.parseColor("#22C55E")
+        private val GREEN_DARK = Color.parseColor("#047857")
+        private val RED = Color.parseColor("#DC2626")
+        private val MUTED = Color.parseColor("#B9C7E8")
+        private const val PREFS = "wincare"
+    }
+
+    private lateinit var prefs: SharedPreferences
+    private val ui = Handler(Looper.getMainLooper())
+    private val cmdExec = Executors.newSingleThreadExecutor()   // ordered commands
+    private val ioExec = Executors.newCachedThreadPool()        // status/apps/launchers/pair
+
+    @Volatile private var host: String = ""
+    @Volatile private var port: Int = 8765
+    @Volatile private var token: String = ""
+    @Volatile private var polling = false
+    @Volatile private var screenGeneration = 0
+    private var inControl = false
+    private var aboutOpen = false
+    private var desktopActive = false
+    private var windowLayer: FrameLayout? = null
+    private var startLayer: FrameLayout? = null
+    private var clockView: TextView? = null
+    private var trayView: TextView? = null
+    private var lastErrorToastAt = 0L
+
+    private var screenView: ImageView? = null
+    private var statusView: TextView? = null
+    private var appsBox: LinearLayout? = null
+    private var launchersBox: LinearLayout? = null
+    private var lastBitmap: Bitmap? = null
+
+    // ---- file transfer state ----
+    @Volatile private var transferActive = false
+    @Volatile private var transferCancel = false
+    @Volatile private var activeConn: HttpURLConnection? = null
+    @Volatile private var filePolling = false
+    private var transferStatusView: TextView? = null
+    private var transferBar: ProgressBar? = null
+    private var transferHistoryBox: LinearLayout? = null
+
+    // ---------- lifecycle ----------
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        host = prefs.getString("host", "") ?: ""
+        port = prefs.getInt("port", 8765)
+        token = prefs.getString("token", "") ?: ""
+        showDesktop()
+        startClock()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (inControl && !aboutOpen) startPolling()
+        startFilePolling()
+    }
+
+    override fun onPause() {
+        polling = false
+        screenGeneration++
+        filePolling = false
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        polling = false
+        ui.removeCallbacksAndMessages(null)
+        cmdExec.shutdownNow()
+        ioExec.shutdownNow()
+        super.onDestroy()
+    }
+
+    // ---------- small UI helpers ----------
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun rounded(color: Int, radius: Int = 14, stroke: Int = 0): GradientDrawable {
+        val d = GradientDrawable()
+        d.shape = GradientDrawable.RECTANGLE
+        d.cornerRadius = dp(radius).toFloat()
+        d.setColor(color)
+        if (stroke != 0) d.setStroke(dp(1), stroke)
+        return d
+    }
+
+    private fun lp(w: Int = ViewGroup.LayoutParams.MATCH_PARENT,
+                   h: Int = ViewGroup.LayoutParams.WRAP_CONTENT,
+                   top: Int = 0, bottom: Int = 0, weight: Float = 0f): LinearLayout.LayoutParams {
+        val p = LinearLayout.LayoutParams(w, h, weight)
+        p.topMargin = dp(top); p.bottomMargin = dp(bottom)
+        return p
+    }
+
+    private fun text(s: String, size: Float = 15f, bold: Boolean = false,
+                     color: Int = Color.WHITE, gravity: Int = Gravity.START): TextView {
+        val t = TextView(this)
+        t.text = s; t.textSize = size; t.setTextColor(color); t.gravity = gravity
+        if (bold) t.setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+        t.setLineSpacing(0f, 1.15f)
+        return t
+    }
+
+    private fun button(label: String, color: Int = BLUE, onClick: () -> Unit): Button {
+        val b = Button(this)
+        b.text = label; b.isAllCaps = false; b.textSize = 14f
+        b.setTextColor(Color.WHITE)
+        b.setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+        b.background = rounded(color, 12)
+        b.setPadding(dp(10), dp(8), dp(10), dp(8))
+        b.setOnClickListener { onClick() }
+        return b
+    }
+
+    private fun card(): LinearLayout {
+        val c = LinearLayout(this)
+        c.orientation = LinearLayout.VERTICAL
+        c.background = rounded(CARD, 16)
+        c.setPadding(dp(16), dp(14), dp(16), dp(14))
+        return c
+    }
+
+    private fun row(vararg views: View, gap: Int = 8): LinearLayout {
+        val r = LinearLayout(this)
+        r.orientation = LinearLayout.HORIZONTAL
+        views.forEachIndexed { i, v ->
+            val p = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            if (i > 0) p.leftMargin = dp(gap)
+            r.addView(v, p)
+        }
+        return r
+    }
+
+    private fun scrollRoot(content: LinearLayout): ScrollView {
+        val sv = ScrollView(this)
+        sv.setBackgroundColor(NAVY)
+        sv.isFillViewport = true
+        content.setPadding(dp(16), dp(18), dp(16), dp(28))
+        sv.addView(content, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        return sv
+    }
+
+    private fun header(title: String, subtitle: String): LinearLayout {
+        val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
+        val top = LinearLayout(this); top.orientation = LinearLayout.HORIZONTAL
+        top.gravity = Gravity.CENTER_VERTICAL
+        val t = text(title, 26f, true); top.addView(t, lp(0, weight = 1f))
+        val badge = text("FREE", 12f, true, Color.WHITE, Gravity.CENTER)
+        badge.background = rounded(GREEN, 20)
+        badge.setPadding(dp(12), dp(4), dp(12), dp(4))
+        top.addView(badge)
+        box.addView(top)
+        box.addView(text(subtitle, 14f, false, MUTED), lp(top = 2))
+        return box
+    }
+
+    private fun toast(msg: String, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastErrorToastAt < 4000) return
+        lastErrorToastAt = now
+        ui.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun field(hint: String, value: String, type: Int): EditText {
+        val e = EditText(this)
+        e.hint = hint; e.setText(value); e.inputType = type
+        e.setTextColor(Color.WHITE); e.setHintTextColor(MUTED); e.textSize = 16f
+        e.background = rounded(CARD2, 12)
+        e.setPadding(dp(14), dp(12), dp(14), dp(12))
+        e.setSingleLine(true)
+        return e
+    }
+
+    // ---------- pairing screen ----------
+    private fun showPairing(message: String? = null) {
+        showDesktop()
+        openWindow("Mobile Control", "📱", pairingView(message))
+    }
+
+    private fun pairingView(message: String? = null): LinearLayout {
+        aboutOpen = false
+        inControl = false
+        polling = false; screenGeneration++
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.addView(header("🛡️ WinCare Pro", "Clean • Optimize • Control — free for everyone"))
+        val c = card()
+        c.addView(text("Pair with your PC", 19f, true))
+        c.addView(text("Open WinCare Pro on your Windows PC, turn on Mobile Control, " +
+            "then enter the PC address and the 6-digit pairing code shown there. " +
+            "Phone and PC must be on the same Wi-Fi.", 14f, false, MUTED), lp(top = 6, bottom = 12))
+        if (message != null) c.addView(text(message, 14f, true, Color.parseColor("#FCA5A5")), lp(bottom = 10))
+
+        val hostField = field("PC IP / host  e.g. 192.168.1.10", host,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val portField = field("Port", port.toString(), InputType.TYPE_CLASS_NUMBER)
+        val codeField = field("6-digit pairing code", "", InputType.TYPE_CLASS_NUMBER)
+        val savedName = prefs.getString("device_name", "") ?: ""
+        val nameField = field("This phone's name", savedName.ifEmpty { Build.MODEL ?: "Android phone" },
+            InputType.TYPE_CLASS_TEXT)
+        c.addView(text("PC IP / host", 13f, true, MUTED)); c.addView(hostField, lp(top = 4, bottom = 10))
+        c.addView(text("Port", 13f, true, MUTED)); c.addView(portField, lp(top = 4, bottom = 10))
+        c.addView(text("Pairing code", 13f, true, MUTED)); c.addView(codeField, lp(top = 4, bottom = 10))
+        c.addView(text("Device name", 13f, true, MUTED)); c.addView(nameField, lp(top = 4, bottom = 14))
+
+        val status = text("", 14f, false, MUTED)
+        val pairBtn = button("Pair & Connect", GREEN) {
+            val h = cleanHost(hostField.text.toString())
+            val p = portField.text.toString().trim().toIntOrNull() ?: 8765
+            val code = codeField.text.toString().trim()
+            val name = nameField.text.toString().trim().ifEmpty { "Android phone" }
+            when {
+                h.isEmpty() -> status.text = "Enter the PC IP / host first."
+                code.length != 6 || !code.all { it.isDigit() } ->
+                    status.text = "Pairing code must be exactly 6 digits."
+                else -> {
+                    status.text = "Pairing with $h:$p …"
+                    ioExec.execute {
+                        try {
+                            val body = JSONObject().put("code", code).put("device_name", name)
+                            val (codeHttp, resp) = http("POST", h, p, "/api/pair", body.toString(), null)
+                            if (codeHttp == 200) {
+                                val tok = JSONObject(resp).optString("token")
+                                if (tok.isEmpty()) throw Exception("PC did not return a token.")
+                                host = h; port = p; token = tok
+                                prefs.edit().putString("host", h).putInt("port", p)
+                                    .putString("token", tok).putString("device_name", name).apply()
+                                ui.post { toast("Paired ✓", true); showControl() }
+                            } else {
+                                val err = try { JSONObject(resp).optString("error") } catch (e: Exception) { "" }
+                                ui.post { status.text = "Pairing failed ($codeHttp)" +
+                                    if (err.isNotEmpty()) ": $err" else ". Check the code and try again." }
+                            }
+                        } catch (e: Exception) {
+                            ui.post { status.text = "Could not reach PC: ${e.message ?: e.javaClass.simpleName}. " +
+                                "Check IP, port, same Wi-Fi, and that Mobile Control is on." }
+                        }
+                    }
+                }
+            }
+        }
+        c.addView(pairBtn, lp(bottom = 8))
+        c.addView(status)
+        root.addView(c, lp(top = 16))
+        root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
+        root.addView(text("WinCare Pro 0.1.0 · Free — no license, no activation, all features unlocked.",
+            12f, false, MUTED, Gravity.CENTER), lp(top = 14))
+        return root
+    }
+
+    private fun cleanHost(raw: String): String =
+        raw.trim().removePrefix("http://").removePrefix("https://").trimEnd('/').substringBefore('/')
+
+    private fun base(): String = "http://$host:$port"
+
+    // ---------- HTTP ----------
+    /** Returns (statusCode, body). Throws on network failure. */
+    private fun http(method: String, h: String, p: Int, path: String,
+                     jsonBody: String?, bearer: String?): Pair<Int, String> {
+        val conn = URL("http://$h:$p$path").openConnection() as HttpURLConnection
+        conn.requestMethod = method
+        conn.connectTimeout = 5000
+        conn.readTimeout = 8000
+        conn.setRequestProperty("Accept", "application/json")
+        if (!bearer.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer $bearer")
+        if (jsonBody != null) {
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val body = if (stream == null) "" else BufferedReader(InputStreamReader(stream, Charsets.UTF_8))
+            .use { it.readText() }
+        conn.disconnect()
+        return code to body
+    }
+
+    private fun api(method: String, path: String, jsonBody: String? = null): Pair<Int, String> =
+        http(method, host, port, path, jsonBody, token)
+
+    private fun onUnauthorized() {
+        ui.post {
+            if (!inControl) return@post
+            token = ""
+            prefs.edit().remove("token").apply()
+            toast("Session expired — please pair again.", true)
+            showPairing("Your pairing is no longer valid. Enter a new code from the PC.")
+        }
+    }
+
+    /** Fire-and-forget ordered command; errors toast (throttled), 401 returns to pairing. */
+    private fun send(path: String, body: JSONObject = JSONObject(), label: String? = null) {
+        cmdExec.execute {
+            try {
+                val (code, resp) = api("POST", path, body.toString())
+                when {
+                    code == 401 || code == 403 -> onUnauthorized()
+                    code !in 200..299 -> {
+                        val err = try { JSONObject(resp).optString("error") } catch (e: Exception) { "" }
+                        toast((label ?: "Command") + " failed ($code)" + if (err.isNotEmpty()) ": $err" else "")
+                    }
+                }
+            } catch (e: Exception) {
+                toast("PC unreachable: ${e.message ?: "network error"}")
+            }
+        }
+    }
+
+    private fun clickAt(x: Double, y: Double, buttonName: String = "left", double: Boolean = false) =
+        send("/api/click", JSONObject().put("x", x).put("y", y)
+            .put("button", buttonName).put("double", double), "Click")
+
+    // ---------- control screen ----------
+    private fun showControl() {
+        aboutOpen = false
+        desktopActive = false
+        inControl = true
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.addView(header("🛡️ WinCare Pro", "Clean • Optimize • Control — $host:$port"))
+        root.addView(button("⌂ Desktop", CARD2) { showDesktop() }, lp(top = 10))
+
+        val statusCard = card()
+        val status = text("Connecting to $host:$port …", 14f, false, MUTED)
+        statusView = status
+        statusCard.addView(status)
+        root.addView(statusCard, lp(top = 14))
+
+        // Live screen
+        val screenCard = card()
+        screenCard.addView(text("PC Screen", 17f, true))
+        screenCard.addView(text("Tap = click · Long-press = right-click · Drag = drag · Two fingers = scroll",
+            12f, false, MUTED), lp(top = 2, bottom = 8))
+        val iv = ImageView(this)
+        iv.scaleType = ImageView.ScaleType.FIT_CENTER
+        iv.setBackgroundColor(Color.BLACK)
+        iv.background = rounded(Color.BLACK, 10)
+        iv.contentDescription = "Live PC screen"
+        val screenH = (resources.displayMetrics.widthPixels * 0.62f).toInt()
+        screenCard.addView(iv, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, screenH))
+        screenView = iv
+        attachTouch(iv)
+        screenCard.addView(row(
+            button("🖱 Right-click", CARD2) {
+                send("/api/click", JSONObject().put("button", "right").put("double", false), "Right-click") },
+            button("Double-click", CARD2) {
+                send("/api/click", JSONObject().put("button", "left").put("double", true), "Double-click") },
+            button("⬆ Scroll", CARD2) { send("/api/scroll", JSONObject().put("d", 1).put("n", 3), "Scroll") },
+            button("⬇ Scroll", CARD2) { send("/api/scroll", JSONObject().put("d", -1).put("n", 3), "Scroll") }
+        ), lp(top = 10))
+        root.addView(screenCard, lp(top = 14))
+
+        // Keyboard
+        val kb = card()
+        kb.addView(text("Keyboard", 17f, true), lp(bottom = 8))
+        val typeField = field("Type text to send to PC…", "", InputType.TYPE_CLASS_TEXT)
+        kb.addView(typeField, lp(bottom = 8))
+        kb.addView(row(
+            button("Send text", GREEN) {
+                val t = typeField.text.toString()
+                if (t.isNotEmpty()) { send("/api/type", JSONObject().put("text", t), "Type"); typeField.setText("") }
+            },
+            button("Send + Enter", BLUE) {
+                val t = typeField.text.toString()
+                if (t.isNotEmpty()) send("/api/type", JSONObject().put("text", t), "Type")
+                send("/api/key", JSONObject().put("key", "enter"), "Enter")
+                typeField.setText("")
+            }
+        ), lp(bottom = 8))
+        kb.addView(row(
+            button("Enter", CARD2) { key("enter") },
+            button("⌫ Back", CARD2) { key("backspace") },
+            button("Esc", CARD2) { key("esc") },
+            button("Tab", CARD2) { key("tab") }
+        ), lp(bottom = 8))
+        kb.addView(row(
+            button("⊞ Win", CARD2) { key("win") },
+            button("Alt+Tab", CARD2) { key("alt+tab") },
+            button("Ctrl+C", CARD2) { key("ctrl+c") },
+            button("Ctrl+V", CARD2) { key("ctrl+v") }
+        ))
+        root.addView(kb, lp(top = 14))
+
+        // Launchers
+        val launchCard = card()
+        launchCard.addView(text("Launch apps", 17f, true), lp(bottom = 8))
+        val hsv = HorizontalScrollView(this); hsv.isHorizontalScrollBarEnabled = false
+        val launchBox = LinearLayout(this); launchBox.orientation = LinearLayout.HORIZONTAL
+        launchBox.addView(text("Loading…", 14f, false, MUTED))
+        hsv.addView(launchBox)
+        launchersBox = launchBox
+        launchCard.addView(hsv)
+        root.addView(launchCard, lp(top = 14))
+
+        // Running apps
+        val appsCard = card()
+        val appsHead = LinearLayout(this); appsHead.orientation = LinearLayout.HORIZONTAL
+        appsHead.gravity = Gravity.CENTER_VERTICAL
+        appsHead.addView(text("Running apps", 17f, true), lp(0, weight = 1f))
+        appsHead.addView(button("↻ Refresh", CARD2) { loadApps(); loadLaunchers(); loadStatus() })
+        appsCard.addView(appsHead, lp(bottom = 8))
+        val aBox = LinearLayout(this); aBox.orientation = LinearLayout.VERTICAL
+        aBox.addView(text("Loading…", 14f, false, MUTED))
+        appsBox = aBox
+        appsCard.addView(aBox)
+        root.addView(appsCard, lp(top = 14))
+
+        // Power
+        val power = card()
+        power.addView(text("Power", 17f, true), lp(bottom = 8))
+        power.addView(row(
+            button("🔒 Lock", BLUE) { powerAction("lock", "Lock") },
+            button("🌙 Sleep", CARD2) { confirmPower("sleep", "Sleep") },
+            button("🖥 Screen off", CARD2) { powerAction("screenoff", "Screen off") }
+        ), lp(bottom = 8))
+        power.addView(row(
+            button("↻ Restart", Color.parseColor("#D97706")) { confirmPower("restart", "Restart") },
+            button("⏻ Shutdown", RED) { confirmPower("shutdown", "Shutdown") },
+            button("✕ Cancel", CARD2) { powerAction("cancel", "Cancel") }
+        ))
+        root.addView(power, lp(top = 14))
+
+        root.addView(row(
+            button("About", CARD2) { showAbout { showControl() } },
+            button("Disconnect / Unpair", RED) {
+                AlertDialog.Builder(this)
+                    .setTitle("Disconnect?")
+                    .setMessage("This removes the pairing token from this phone. " +
+                        "Your other settings stay saved. You can pair again with a new code.")
+                    .setPositiveButton("Disconnect") { _, _ ->
+                        token = ""
+                        prefs.edit().remove("token").apply()
+                        showPairing()
+                    }
+                    .setNegativeButton("Keep connected", null)
+                    .show()
+            }
+        ), lp(top = 14))
+        root.addView(text("WinCare Pro 0.1.0 · Free for everyone — all features unlocked.",
+            12f, false, MUTED, Gravity.CENTER), lp(top = 14))
+
+        setContentView(scrollRoot(root))
+        startPolling()
+        loadStatus(); loadApps(); loadLaunchers()
+    }
+
+    private fun key(k: String) = send("/api/key", JSONObject().put("key", k), "Key $k")
+
+    private fun powerAction(action: String, label: String) {
+        send("/api/power", JSONObject().put("action", action), label)
+        toast("$label sent to PC", true)
+    }
+
+    private fun confirmPower(action: String, label: String) {
+        AlertDialog.Builder(this)
+            .setTitle("$label the PC?")
+            .setMessage("Are you sure you want to $label the connected PC ($host)? " +
+                "Unsaved work on the PC may be lost.")
+            .setPositiveButton(label) { _, _ -> powerAction(action, label) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ---------- touch gestures on the live screen ----------
+    private fun attachTouch(iv: ImageView) {
+        var downX = 0f; var downY = 0f; var downAt = 0L
+        var dragging = false; var longFired = false; var pressed = false; var multiTouch = false
+        var lastMoveSent = 0L
+        var twoFingerY = 0f; var scrollAccum = 0f
+        val slop = dp(12).toFloat()
+
+        fun fracXY(px: Float, py: Float): Pair<Double, Double>? {
+            val d = iv.drawable ?: return null
+            val iw = d.intrinsicWidth; val ih = d.intrinsicHeight
+            if (iw <= 0 || ih <= 0 || iv.width == 0 || iv.height == 0) return null
+            val scale = min(iv.width.toFloat() / iw, iv.height.toFloat() / ih)
+            val dw = iw * scale; val dh = ih * scale
+            val ox = (iv.width - dw) / 2f; val oy = (iv.height - dh) / 2f
+            val x = ((px - ox) / dw).toDouble().coerceIn(0.0, 1.0)
+            val y = ((py - oy) / dh).toDouble().coerceIn(0.0, 1.0)
+            return x to y
+        }
+
+        fun frac(e: MotionEvent, index: Int = 0): Pair<Double, Double>? = fracXY(e.getX(index), e.getY(index))
+
+
+        iv.setOnTouchListener { v, e ->
+            v.parent?.requestDisallowInterceptTouchEvent(true)
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.x; downY = e.y; downAt = System.currentTimeMillis(); pressed = true
+                    dragging = false; longFired = false; multiTouch = false; scrollAccum = 0f
+                    val lx = e.x; val ly = e.y; val startedAt = downAt
+                    ui.postDelayed({
+                        if (pressed && !dragging && !longFired && startedAt == downAt) {
+                            longFired = true
+                            fracXY(lx, ly)?.let { (x, y) -> clickAt(x, y, "right") }
+                        }
+                    }, 520)
+                    true
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (e.pointerCount == 2) {
+                        multiTouch = true
+                        twoFingerY = (e.getY(0) + e.getY(1)) / 2f
+                        if (dragging) { // cancel drag before scrolling
+                            dragging = false
+                            send("/api/mouse", JSONObject().put("action", "up").put("button", "left"), "Mouse")
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (e.pointerCount >= 2) {
+                        val cy = (e.getY(0) + e.getY(1)) / 2f
+                        scrollAccum += cy - twoFingerY
+                        twoFingerY = cy
+                        val step = dp(28).toFloat()
+                        while (abs(scrollAccum) >= step) {
+                            // fingers move down -> content scrolls up (d=1), and vice versa
+                            val d = if (scrollAccum > 0) 1 else -1
+                            send("/api/scroll", JSONObject().put("d", d).put("n", 2), "Scroll")
+                            scrollAccum -= step * d
+                        }
+                    } else if (!longFired) {
+                        val moved = abs(e.x - downX) + abs(e.y - downY)
+                        if (!dragging && moved > slop) {
+                            dragging = true
+                            frac(e)?.let { (x, y) ->
+                                send("/api/moveto", JSONObject().put("x", x).put("y", y), "Move")
+                                send("/api/mouse", JSONObject().put("action", "down").put("button", "left"), "Mouse")
+                            }
+                        } else if (dragging) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastMoveSent >= 40) {
+                                lastMoveSent = now
+                                frac(e)?.let { (x, y) ->
+                                    send("/api/moveto", JSONObject().put("x", x).put("y", y), "Move") }
+                            }
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    pressed = false
+                    val held = System.currentTimeMillis() - downAt
+                    when {
+                        dragging -> {
+                            frac(e)?.let { (x, y) ->
+                                send("/api/moveto", JSONObject().put("x", x).put("y", y), "Move") }
+                            send("/api/mouse", JSONObject().put("action", "up").put("button", "left"), "Mouse")
+                            dragging = false
+                        }
+                        e.actionMasked == MotionEvent.ACTION_UP && !longFired && !multiTouch && held < 500 ->
+                            frac(e)?.let { (x, y) -> clickAt(x, y) }
+                    }
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    true
+                }
+                else -> true
+            }
+        }
+    }
+
+    // ---------- live screen polling (~4-8 fps, adaptive) ----------
+    private fun startPolling() {
+        if (polling || !inControl) return
+        polling = true
+        val gen = ++screenGeneration
+        Thread {
+            var lastStatusAt = 0L
+            while (polling && gen == screenGeneration) {
+                if (transferActive) {   // file transfer gets all bandwidth
+                    try { Thread.sleep(700) } catch (e: InterruptedException) { break }
+                    continue
+                }
+                val started = System.currentTimeMillis()
+                try {
+                    val conn = URL("${base()}/screen.jpg?w=720&q=55")
+                        .openConnection() as HttpURLConnection
+                    conn.connectTimeout = 4000; conn.readTimeout = 6000
+                    conn.setRequestProperty("Authorization", "Bearer $token")
+                    val code = conn.responseCode
+                    if (code == 401 || code == 403) { conn.disconnect(); onUnauthorized(); break }
+                    if (code == 200) {
+                        val bytes = conn.inputStream.use { it.readBytes() }
+                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        if (bmp != null) ui.post {
+                            if (inControl) {
+                                screenView?.setImageBitmap(bmp)
+                                lastBitmap?.recycle(); lastBitmap = bmp
+                            }
+                        }
+                    }
+                    conn.disconnect()
+                } catch (e: Exception) {
+                    ui.post {
+                        if (inControl) statusView?.text =
+                            "⚠ Cannot reach PC at $host:$port — retrying… (${e.message ?: "network error"})"
+                    }
+                    Thread.sleep(1200)
+                }
+                if (started - lastStatusAt > 5000) { lastStatusAt = started; loadStatus() }
+                val elapsed = System.currentTimeMillis() - started
+                val delay = max(30L, 160L - elapsed) // target ~6 fps, never busy-loop
+                try { Thread.sleep(delay) } catch (e: InterruptedException) { break }
+            }
+        }.apply { isDaemon = true; name = "wincare-screen" }.start()
+    }
+
+
+    // ---------- two-way file transfer (raw binary, 1 MiB buffers) ----------
+    private fun fmtBytes(n: Long): String {
+        val units = arrayOf("B", "KB", "MB", "GB")
+        var v = n.toDouble(); var i = 0
+        while (v >= 1024 && i < units.size - 1) { v /= 1024; i++ }
+        return if (i == 0) "$n B" else String.format(Locale.US, "%.1f %s", v, units[i])
+    }
+
+    private fun openSendFiles() {
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        if (token.isEmpty() || host.isEmpty()) {
+            root.addView(text("Pair with your PC first (Mobile Control), then you can " +
+                "send files both ways directly on your home Wi-Fi.", 15f, false, MUTED), lp(bottom = 12))
+            root.addView(button("📱 Pair with PC", GREEN) { openMobileControl() })
+            openWindow("Send Files", "📤", root)
+            return
+        }
+        root.addView(text("Phone ⇄ PC, direct on your home Wi-Fi (no cloud). " +
+            "Fastest on 5 GHz Wi-Fi. Files you send land in Downloads/WinCare Received " +
+            "on the PC; files from the PC land in Downloads/WinCare on this phone. " +
+            "Limit 10 GB per file.", 14f, false, MUTED), lp(bottom = 12))
+        root.addView(button("📤 Send files to PC", GREEN) { pickFiles() }, lp(bottom = 8))
+        root.addView(row(
+            button("📥 Check for files from PC", BLUE) { checkPendingFiles(manual = true) },
+            button("✕ Cancel transfer", RED) {
+                transferCancel = true
+                try { activeConn?.disconnect() } catch (e: Exception) { }
+            }
+        ), lp(bottom = 12))
+        val status = text(if (transferActive) "Transferring…" else "No transfer running.",
+            14f, false, MUTED)
+        transferStatusView = status
+        root.addView(status, lp(bottom = 8))
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        bar.max = 100; bar.progress = 0
+        transferBar = bar
+        root.addView(bar, lp(bottom = 14))
+        root.addView(text("History", 16f, true), lp(bottom = 6))
+        val hist = LinearLayout(this); hist.orientation = LinearLayout.VERTICAL
+        transferHistoryBox = hist
+        root.addView(hist)
+        refreshHistory()
+        openWindow("Send Files", "📤", root)
+    }
+
+    private fun pickFiles() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        try { startActivityForResult(intent, 4101) }
+        catch (e: Exception) { toast("No file picker available", true) }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 4101 || resultCode != RESULT_OK || data == null) return
+        val uris = mutableListOf<Uri>()
+        val clip = data.clipData
+        if (clip != null) for (i in 0 until clip.itemCount) uris.add(clip.getItemAt(i).uri)
+        else data.data?.let { uris.add(it) }
+        if (uris.isEmpty()) return
+        ioExec.execute {
+            for (uri in uris) {
+                if (transferCancel) break
+                uploadOne(uri)
+            }
+            transferCancel = false
+        }
+    }
+
+    private fun queryNameSize(uri: Uri): Pair<String, Long> {
+        var name = "file"; var size = -1L
+        try {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val si = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (ni >= 0) c.getString(ni)?.let { name = it }
+                    if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                }
+            }
+        } catch (e: Exception) { }
+        return name to size
+    }
+
+    private fun reportProgress(label: String, done: Long, total: Long, startedAt: Long) {
+        val secs = max(0.001, (System.currentTimeMillis() - startedAt) / 1000.0)
+        val speed = done / secs / (1024.0 * 1024.0)
+        val pct = if (total > 0) (100 * done / total).toInt() else 0
+        val eta = if (total > done && speed > 0)
+            " · ETA " + ((total - done) / (speed * 1024 * 1024)).toInt() + "s" else ""
+        ui.post {
+            transferStatusView?.text = "$label $pct% · ${fmtBytes(done)}" +
+                (if (total > 0) " / ${fmtBytes(total)}" else "") +
+                String.format(Locale.US, " · %.1f MB/s", speed) + eta
+            transferBar?.progress = pct
+        }
+    }
+
+    private fun uploadOne(uri: Uri) {
+        val (name, size) = queryNameSize(uri)
+        if (size > 10L * 1024 * 1024 * 1024) {
+            toast("$name is larger than the 10 GB limit", true); return
+        }
+        transferActive = true; transferCancel = false
+        val startedAt = System.currentTimeMillis()
+        var conn: HttpURLConnection? = null
+        try {
+            val encoded = URLEncoder.encode(name, "UTF-8")
+            conn = URL("${base()}/api/files/upload?name=$encoded")
+                .openConnection() as HttpURLConnection
+            activeConn = conn
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 8000; conn.readTimeout = 0
+            conn.doOutput = true
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.setRequestProperty("Content-Type", "application/octet-stream")
+            if (size >= 0) conn.setFixedLengthStreamingMode(size)
+            else conn.setChunkedStreamingMode(1024 * 1024)
+            val input = contentResolver.openInputStream(uri)
+                ?: throw Exception("cannot open file")
+            BufferedInputStream(input, 1024 * 1024).use { inp ->
+                BufferedOutputStream(conn.outputStream, 1024 * 1024).use { out ->
+                    val buf = ByteArray(1024 * 1024)   // 1 MiB raw chunks
+                    var done = 0L; var lastUi = 0L
+                    while (true) {
+                        if (transferCancel) throw Exception("cancelled")
+                        val n = inp.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUi >= 250) {   // throttle UI updates
+                            reportProgress("Sending $name to PC:", done, size, startedAt)
+                            lastUi = now
+                        }
+                    }
+                    out.flush()
+                    reportProgress("Sending $name to PC:", done, size, startedAt)
+                }
+            }
+            val code = conn.responseCode
+            val body = try {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.readText() ?: ""
+            } catch (e: Exception) { "" }
+            if (code == 401 || code == 403) { onUnauthorized(); return }
+            if (code !in 200..299) {
+                val err = try { JSONObject(body).optString("error") } catch (e: Exception) { "" }
+                throw Exception(err.ifEmpty { "PC refused upload ($code)" })
+            }
+            val saved = try { JSONObject(body).optString("name", name) } catch (e: Exception) { name }
+            val secs = max(0.1, (System.currentTimeMillis() - startedAt) / 1000.0)
+            val speed = if (size > 0) size / secs / (1024.0 * 1024.0) else 0.0
+            addHistory("⬆ Sent $saved (${fmtBytes(size)}) to PC · " +
+                String.format(Locale.US, "%.1f MB/s", speed))
+            ui.post {
+                transferStatusView?.text = "✅ Sent $saved to PC (Downloads/WinCare Received)"
+                transferBar?.progress = 100
+            }
+            toast("Sent $saved to PC")
+        } catch (e: Exception) {
+            val cancelled = transferCancel || (e.message ?: "").contains("cancelled", true)
+            addHistory(if (cancelled) "⬆ Cancelled sending $name"
+                       else "⬆ Failed sending $name: ${e.message ?: "network error"}")
+            ui.post {
+                transferStatusView?.text = if (cancelled) "Transfer cancelled."
+                    else "Send failed: ${e.message ?: "network error"}"
+                transferBar?.progress = 0
+            }
+            if (!cancelled) toast("Send failed: ${e.message ?: "network error"}", true)
+        } finally {
+            transferActive = false; activeConn = null
+            try { conn?.disconnect() } catch (e: Exception) { }
+        }
+    }
+
+    /** Poll for PC -> phone files while the app is in the foreground. */
+    private fun startFilePolling() {
+        if (filePolling) return
+        filePolling = true
+        Thread {
+            while (filePolling) {
+                if (token.isNotEmpty() && host.isNotEmpty() && !transferActive) {
+                    checkPendingFiles(manual = false)
+                }
+                try { Thread.sleep(5000) } catch (e: InterruptedException) { break }
+            }
+        }.apply { isDaemon = true; name = "wincare-files" }.start()
+    }
+
+    private fun checkPendingFiles(manual: Boolean) {
+        if (transferActive) return
+        ioExec.execute {
+            try {
+                val (code, resp) = api("GET", "/api/files/pending")
+                if (code == 401 || code == 403) { onUnauthorized(); return@execute }
+                if (code != 200) {
+                    if (manual) toast("Check failed ($code)", true)
+                    return@execute
+                }
+                val arr = JSONArray(resp)
+                if (arr.length() == 0) {
+                    if (manual) ui.post {
+                        transferStatusView?.text = "No files waiting from PC. " +
+                            "On the PC: Mobile Control → Send file to phone."
+                    }
+                    return@execute
+                }
+                for (i in 0 until arr.length()) {
+                    if (transferCancel) break
+                    val item = arr.getJSONObject(i)
+                    downloadOne(item.optString("id"), item.optString("name", "file"),
+                        item.optLong("size", -1))
+                }
+                transferCancel = false
+            } catch (e: Exception) {
+                if (manual) toast("PC unreachable: ${e.message ?: "network error"}", true)
+            }
+        }
+    }
+
+    private fun sanitizeName(name: String): String {
+        var n = name.replace("\\", "/").substringAfterLast("/")
+            .replace(Regex("[\\u0000-\\u001f\\u007f<>:\"\\|?*]"), "_")
+            .trim().trim('.')
+        if (n.isEmpty()) n = "file"
+        return if (n.length > 180) n.take(180) else n
+    }
+
+    private fun uniqueMediaName(name: String): String {
+        if (Build.VERSION.SDK_INT < 29) return name
+        fun exists(candidate: String): Boolean {
+            val sel = MediaStore.Downloads.DISPLAY_NAME + "=? AND " +
+                MediaStore.Downloads.RELATIVE_PATH + "=?"
+            return try {
+                contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Downloads._ID), sel,
+                    arrayOf(candidate, Environment.DIRECTORY_DOWNLOADS + "/WinCare/"),
+                    null)?.use { it.count > 0 } ?: false
+            } catch (e: Exception) { false }
+        }
+        if (!exists(name)) return name
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var i = 1
+        while (exists("$stem ($i)$ext")) i++
+        return "$stem ($i)$ext"
+    }
+
+    private fun downloadOne(id: String, rawName: String, size: Long) {
+        if (id.isEmpty()) return
+        val name = sanitizeName(rawName)
+        transferActive = true; transferCancel = false
+        val startedAt = System.currentTimeMillis()
+        var conn: HttpURLConnection? = null
+        var mediaUri: Uri? = null
+        var legacyFile: File? = null
+        try {
+            conn = URL("${base()}/api/files/download/$id")
+                .openConnection() as HttpURLConnection
+            activeConn = conn
+            conn.connectTimeout = 8000; conn.readTimeout = 0
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            val code = conn.responseCode
+            if (code == 401 || code == 403) { onUnauthorized(); return }
+            if (code != 200) throw Exception("PC could not send $name ($code)")
+            val total = if (size > 0) size else conn.contentLengthLong
+            val outStream: java.io.OutputStream
+            val finalName: String
+            if (Build.VERSION.SDK_INT >= 29) {
+                finalName = uniqueMediaName(name)
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, finalName)
+                    put(MediaStore.Downloads.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS + "/WinCare")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                mediaUri = contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw Exception("cannot create file in Downloads")
+                outStream = contentResolver.openOutputStream(mediaUri)
+                    ?: throw Exception("cannot open Downloads file")
+            } else {
+                val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "WinCare")
+                dir.mkdirs()
+                var f = File(dir, name); var i = 1
+                val dot = name.lastIndexOf('.')
+                val stem = if (dot > 0) name.substring(0, dot) else name
+                val ext = if (dot > 0) name.substring(dot) else ""
+                while (f.exists()) { f = File(dir, "$stem ($i)$ext"); i++ }
+                legacyFile = f; finalName = f.name
+                outStream = FileOutputStream(f)
+            }
+            BufferedInputStream(conn.inputStream, 1024 * 1024).use { inp ->
+                BufferedOutputStream(outStream, 1024 * 1024).use { out ->
+                    val buf = ByteArray(1024 * 1024)
+                    var done = 0L; var lastUi = 0L
+                    while (true) {
+                        if (transferCancel) throw Exception("cancelled")
+                        val n = inp.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUi >= 250) {
+                            reportProgress("Receiving $finalName from PC:", done, total, startedAt)
+                            lastUi = now
+                        }
+                    }
+                    out.flush()
+                    if (total > 0 && done != total) throw Exception("incomplete download")
+                    reportProgress("Receiving $finalName from PC:", done, total, startedAt)
+                }
+            }
+            if (mediaUri != null && Build.VERSION.SDK_INT >= 29) {
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                contentResolver.update(mediaUri, doneValues, null, null)
+            }
+            val secs = max(0.1, (System.currentTimeMillis() - startedAt) / 1000.0)
+            val speed = if (total > 0) total / secs / (1024.0 * 1024.0) else 0.0
+            addHistory("⬇ Received $finalName (${fmtBytes(total)}) from PC · " +
+                String.format(Locale.US, "%.1f MB/s", speed))
+            ui.post {
+                transferStatusView?.text =
+                    "✅ Received $finalName → Downloads/WinCare"
+                transferBar?.progress = 100
+            }
+            toast("Received $finalName from PC")
+        } catch (e: Exception) {
+            // Remove the partial file; the PC keeps it queued for retry.
+            try { mediaUri?.let { contentResolver.delete(it, null, null) } } catch (x: Exception) { }
+            try { legacyFile?.delete() } catch (x: Exception) { }
+            val cancelled = transferCancel || (e.message ?: "").contains("cancelled", true)
+            addHistory(if (cancelled) "⬇ Cancelled receiving $name (still queued on PC)"
+                       else "⬇ Failed receiving $name: ${e.message ?: "network error"}")
+            ui.post {
+                transferStatusView?.text = if (cancelled) "Transfer cancelled."
+                    else "Receive failed: ${e.message ?: "network error"}"
+                transferBar?.progress = 0
+            }
+            if (!cancelled) toast("Receive failed: ${e.message ?: "network error"}", true)
+        } finally {
+            transferActive = false; activeConn = null
+            try { conn?.disconnect() } catch (e: Exception) { }
+        }
+    }
+
+    private fun addHistory(entry: String) {
+        val stamp = SimpleDateFormat("HH:mm", Locale.US).format(Date())
+        val old = prefs.getString("transfer_history", "") ?: ""
+        val lines = (listOf("$stamp  $entry") +
+            old.split("\n").filter { it.isNotEmpty() }).take(20)
+        prefs.edit().putString("transfer_history", lines.joinToString("\n")).apply()
+        ui.post { refreshHistory() }
+    }
+
+    private fun refreshHistory() {
+        val box = transferHistoryBox ?: return
+        box.removeAllViews()
+        val lines = (prefs.getString("transfer_history", "") ?: "")
+            .split("\n").filter { it.isNotEmpty() }
+        if (lines.isEmpty()) {
+            box.addView(text("No transfers yet.", 14f, false, MUTED))
+        } else {
+            lines.forEach { box.addView(text(it, 13f, false, MUTED), lp(bottom = 4)) }
+        }
+    }
+
+    // ---------- status / apps / launchers ----------
+    private fun loadStatus() {
+        if (token.isEmpty() || host.isEmpty()) return
+        ioExec.execute {
+            try {
+                val (code, resp) = api("GET", "/api/status")
+                if (code == 401 || code == 403) { onUnauthorized(); return@execute }
+                if (code != 200) return@execute
+                val o = JSONObject(resp)
+                val hostName = o.optString("host", host)
+                val battery = if (o.has("battery") && !o.isNull("battery"))
+                    "🔋 ${o.optInt("battery")}%" + if (o.optBoolean("plugged")) " (plugged)" else "" else ""
+                val ram = if (o.has("ram_free_gb")) "RAM free ${o.optDouble("ram_free_gb")} GB" else ""
+                val cpu = if (o.has("cpu")) "CPU ${o.optDouble("cpu")}%" else ""
+                val up = if (o.has("uptime_h")) "Up ${o.optDouble("uptime_h")} h" else ""
+                val line = listOf("🟢 $hostName", battery, ram, cpu, up)
+                    .filter { it.isNotEmpty() }.joinToString("  ·  ")
+                ui.post { statusView?.text = line }
+            } catch (e: Exception) { /* screen loop already reports reachability */ }
+        }
+    }
+
+    private fun loadLaunchers() {
+        if (token.isEmpty() || host.isEmpty()) return
+        ioExec.execute {
+            try {
+                val (code, resp) = api("GET", "/api/launchers")
+                if (code == 401 || code == 403) { onUnauthorized(); return@execute }
+                if (code != 200) return@execute
+                val arr = JSONArray(resp)
+                val names = (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotEmpty() }
+                ui.post {
+                    val box = launchersBox ?: return@post
+                    box.removeAllViews()
+                    if (names.isEmpty()) box.addView(text("No launchers reported by PC.", 14f, false, MUTED))
+                    names.forEach { name ->
+                        val b = button(name, BLUE) {
+                            send("/api/launch", JSONObject().put("name", name), "Launch $name")
+                            toast("Launching $name…", true)
+                        }
+                        val p = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        p.rightMargin = dp(8)
+                        box.addView(b, p)
+                    }
+                }
+            } catch (e: Exception) { toast("Launchers failed: ${e.message ?: "network error"}") }
+        }
+    }
+
+    private fun loadApps() {
+        if (token.isEmpty() || host.isEmpty()) return
+        ioExec.execute {
+            try {
+                val (code, resp) = api("GET", "/api/apps")
+                if (code == 401 || code == 403) { onUnauthorized(); return@execute }
+                if (code != 200) { toast("Apps failed ($code)"); return@execute }
+                val arr = JSONArray(resp)
+                data class AppInfo(val name: String, val count: Int, val mb: Double, val prot: Boolean)
+                val apps = (0 until arr.length()).map {
+                    val o = arr.optJSONObject(it) ?: JSONObject()
+                    AppInfo(o.optString("name", "?"), o.optInt("count", 1),
+                        o.optDouble("mb", 0.0), o.optBoolean("protected", false))
+                }.sortedByDescending { it.mb }
+                ui.post {
+                    val box = appsBox ?: return@post
+                    box.removeAllViews()
+                    if (apps.isEmpty()) box.addView(text("No running apps reported.", 14f, false, MUTED))
+                    apps.forEach { app ->
+                        val r = LinearLayout(this); r.orientation = LinearLayout.HORIZONTAL
+                        r.gravity = Gravity.CENTER_VERTICAL
+                        r.background = rounded(CARD2, 10)
+                        r.setPadding(dp(12), dp(8), dp(8), dp(8))
+                        val label = text(
+                            "${app.name}" + if (app.count > 1) " ×${app.count}" else "" +
+                                "\n${"%.0f".format(app.mb)} MB" + if (app.prot) " · protected" else "",
+                            14f)
+                        r.addView(label, lp(0, weight = 1f))
+                        if (!app.prot) {
+                            r.addView(button("Close", RED) {
+                                AlertDialog.Builder(this)
+                                    .setTitle("Close ${app.name}?")
+                                    .setMessage("Close ${app.name} on the PC? Unsaved work in it may be lost.")
+                                    .setPositiveButton("Close") { _, _ ->
+                                        send("/api/close", JSONObject().put("name", app.name), "Close ${app.name}")
+                                        ui.postDelayed({ loadApps() }, 1200)
+                                    }
+                                    .setNegativeButton("Cancel", null).show()
+                            })
+                        }
+                        box.addView(r, lp(bottom = 6))
+                    }
+                }
+            } catch (e: Exception) { toast("Apps failed: ${e.message ?: "network error"}") }
+        }
+    }
+
+    // ---------- Windows-style desktop home (in-app launcher feel) ----------
+    private fun startClock() {
+        val tick = object : Runnable {
+            override fun run() {
+                val now = Date()
+                clockView?.text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(now) +
+                    "\n" + SimpleDateFormat("EEE d MMM", Locale.getDefault()).format(now)
+                trayView?.text = trayText()
+                ui.postDelayed(this, 15000)
+            }
+        }
+        ui.post(tick)
+    }
+
+    private fun trayText(): String {
+        var wifi = "📡"
+        try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) wifi = "📶"
+        } catch (e: Exception) { /* tray is decorative */ }
+        var batt = ""
+        try {
+            val i = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = i?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = i?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            if (level >= 0 && scale > 0) batt = " 🔋${level * 100 / scale}%"
+        } catch (e: Exception) { /* ignore */ }
+        return wifi + batt
+    }
+
+    private fun wallpaper(): View = object : View(this) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat(); val h = height.toFloat()
+            // original WinCare artwork: deep-navy gradient + soft blue/green glow arcs
+            val grad = android.graphics.LinearGradient(0f, 0f, w, h,
+                Color.parseColor("#071633"), Color.parseColor("#0B2A6B"),
+                android.graphics.Shader.TileMode.CLAMP)
+            paint.shader = grad; paint.style = Paint.Style.FILL
+            canvas.drawRect(0f, 0f, w, h, paint)
+            paint.shader = null
+            paint.color = Color.argb(46, 34, 197, 94)
+            canvas.drawCircle(w * 0.92f, h * 0.18f, w * 0.55f, paint)
+            paint.color = Color.argb(40, 37, 99, 235)
+            canvas.drawCircle(w * 0.05f, h * 0.85f, w * 0.65f, paint)
+            paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(2).toFloat()
+            paint.color = Color.argb(70, 125, 211, 252)
+            canvas.drawCircle(w * 0.92f, h * 0.18f, w * 0.38f, paint)
+            canvas.drawCircle(w * 0.92f, h * 0.18f, w * 0.24f, paint)
+            paint.color = Color.argb(55, 34, 197, 94)
+            canvas.drawCircle(w * 0.05f, h * 0.85f, w * 0.42f, paint)
+        }
+    }
+
+    private data class DeskIcon(val icon: String, val label: String, val color: Int, val open: () -> Unit)
+
+    private fun showDesktop() {
+        desktopActive = true
+        aboutOpen = false
+        inControl = false
+        polling = false; screenGeneration++
+        val frame = FrameLayout(this)
+        frame.addView(wallpaper(), FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val content = LinearLayout(this); content.orientation = LinearLayout.VERTICAL
+        content.setPadding(dp(16), dp(20), dp(16), dp(76))
+        content.addView(header("🛡️ WinCare Pro", "Clean • Optimize • Control"))
+        val widget = card()
+        widget.background = rounded(Color.argb(215, 16, 38, 92), 16)
+        val paired = token.isNotEmpty() && host.isNotEmpty()
+        val status = text(
+            if (paired) "🟢 Paired with $host:$port — loading PC status…"
+            else "⚪ Not paired yet — tap Mobile Control to pair with your PC.",
+            14f, false, MUTED)
+        statusView = status
+        widget.addView(status)
+        widget.setOnClickListener { openMobileControl() }
+        content.addView(widget, lp(top = 14, bottom = 18))
+
+        val icons = listOf(
+            DeskIcon("🖥️", "This PC", BLUE) { openThisPc() },
+            DeskIcon("🧹", "PC Cleaner", GREEN) { openPcTool("PC Cleaner", "🧹",
+                "Junk, cache and temp cleaning runs on the PC in WinCare Pro. " +
+                "This phone shows live PC status below; start a scan from the PC app.") },
+            DeskIcon("📦", "App Manager", Color.parseColor("#7C3AED")) { openAppManager() },
+            DeskIcon("💾", "Drive Cleaner", Color.parseColor("#0891B2")) { openPcTool("Drive Cleaner", "💾",
+                "Drive analysis and safe cleanup run on the PC in WinCare Pro, with preview before anything is removed. " +
+                "Live PC status is below.") },
+            DeskIcon("🩺", "PC Health", Color.parseColor("#DB2777")) { openPcTool("PC Health", "🩺",
+                "Live health signals from your PC are below. The full health report is in WinCare Pro on the PC.") },
+            DeskIcon("📱", "Mobile Control", GREEN) { openMobileControl() },
+            DeskIcon("📤", "Send Files", Color.parseColor("#0EA5E9")) { openSendFiles() },
+            DeskIcon("🗑️", "Recycle Bin", Color.parseColor("#64748B")) { openPcTool("Recycle Bin", "🗑️",
+                "The Recycle Bin is managed on the PC. WinCare Pro never permanently deletes cleaned files without " +
+                "preview/quarantine on the PC side.") },
+            DeskIcon("⚙️", "Settings", Color.parseColor("#475569")) { openSettings() },
+            DeskIcon("ℹ️", "About", Color.parseColor("#D97706")) { showAbout { showDesktop() } }
+        )
+        icons.chunked(4).forEach { chunk ->
+            val r = LinearLayout(this); r.orientation = LinearLayout.HORIZONTAL
+            chunk.forEach { d ->
+                val cell = LinearLayout(this); cell.orientation = LinearLayout.VERTICAL
+                cell.gravity = Gravity.CENTER_HORIZONTAL
+                cell.setPadding(dp(4), dp(8), dp(4), dp(8))
+                val tile = text(d.icon, 26f, false, Color.WHITE, Gravity.CENTER)
+                tile.background = rounded(d.color, 16)
+                tile.setPadding(0, dp(12), 0, dp(12))
+                cell.addView(tile, LinearLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.WRAP_CONTENT))
+                val label = text(d.label, 12f, true, Color.WHITE, Gravity.CENTER)
+                label.setShadowLayer(4f, 0f, 1f, Color.BLACK)
+                cell.addView(label, lp(top = 5))
+                cell.setOnClickListener { d.open() }
+                r.addView(cell, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            repeat(4 - chunk.size) {
+                r.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            }
+            content.addView(r, lp(bottom = 6))
+        }
+        val scroll = ScrollView(this); scroll.isFillViewport = true
+        scroll.addView(content)
+        frame.addView(scroll, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val winLayer = FrameLayout(this); winLayer.visibility = View.GONE
+        windowLayer = winLayer
+        frame.addView(winLayer, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val sLayer = FrameLayout(this); sLayer.visibility = View.GONE
+        startLayer = sLayer
+        frame.addView(sLayer, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        frame.addView(taskbar(), FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(60), Gravity.BOTTOM))
+        setContentView(frame)
+        if (paired) loadStatus()
+    }
+
+    private fun taskbar(): LinearLayout {
+        val bar = LinearLayout(this); bar.orientation = LinearLayout.HORIZONTAL
+        bar.gravity = Gravity.CENTER_VERTICAL
+        bar.setBackgroundColor(Color.argb(235, 7, 18, 44))
+        bar.setPadding(dp(8), dp(6), dp(10), dp(6))
+        val start = button("▦ Start", BLUE) { toggleStartMenu() }
+        bar.addView(start)
+        listOf("📱" to { openMobileControl() },
+               "📤" to { openSendFiles() },
+               "📦" to { openAppManager() },
+               "ℹ️" to { showAbout { showDesktop() } }).forEach { (icon, act) ->
+            val b = button(icon, CARD2, act)
+            val p = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT)
+            p.leftMargin = dp(6)
+            bar.addView(b, p)
+        }
+        bar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        val tray = text(trayText(), 13f, false, MUTED, Gravity.END)
+        trayView = tray
+        bar.addView(tray)
+        val clock = text("", 12f, true, Color.WHITE, Gravity.END)
+        clockView = clock
+        val cp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT)
+        cp.leftMargin = dp(10)
+        bar.addView(clock, cp)
+        return bar
+    }
+
+    private fun closeWindow() {
+        windowLayer?.removeAllViews()
+        windowLayer?.visibility = View.GONE
+    }
+
+    /** Windows-style window panel: title bar with minimize/close, scrollable body. */
+    private fun openWindow(title: String, icon: String, body: LinearLayout) {
+        val layer = windowLayer ?: return
+        startLayer?.visibility = View.GONE
+        layer.removeAllViews()
+        val panel = LinearLayout(this); panel.orientation = LinearLayout.VERTICAL
+        panel.background = rounded(CARD, 14, BLUE)
+        val titleBar = LinearLayout(this); titleBar.orientation = LinearLayout.HORIZONTAL
+        titleBar.gravity = Gravity.CENTER_VERTICAL
+        titleBar.background = rounded(CARD2, 14)
+        titleBar.setPadding(dp(14), dp(6), dp(6), dp(6))
+        titleBar.addView(text("$icon  $title", 16f, true), lp(0, weight = 1f))
+        titleBar.addView(button("—", CARD) { closeWindow() })
+        val x = button("✕", RED) { closeWindow() }
+        val xp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT)
+        xp.leftMargin = dp(6)
+        titleBar.addView(x, xp)
+        panel.addView(titleBar)
+        body.setPadding(dp(16), dp(14), dp(16), dp(20))
+        val sv = ScrollView(this); sv.addView(body)
+        panel.addView(sv, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        val pp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT)
+        pp.setMargins(dp(10), dp(14), dp(10), dp(70))
+        layer.addView(panel, pp)
+        layer.visibility = View.VISIBLE
+    }
+
+    private fun toggleStartMenu() {
+        val layer = startLayer ?: return
+        if (layer.visibility == View.VISIBLE) { layer.visibility = View.GONE; return }
+        layer.removeAllViews()
+        layer.setBackgroundColor(Color.argb(120, 0, 0, 0))
+        layer.setOnClickListener { layer.visibility = View.GONE }
+        val menu = LinearLayout(this); menu.orientation = LinearLayout.VERTICAL
+        menu.background = rounded(CARD, 16, BLUE)
+        menu.setPadding(dp(16), dp(14), dp(16), dp(14))
+        menu.setOnClickListener { /* keep open */ }
+        val prof = LinearLayout(this); prof.orientation = LinearLayout.HORIZONTAL
+        prof.gravity = Gravity.CENTER_VERTICAL
+        val photo = ImageView(this)
+        photo.setImageResource(R.drawable.forkan)
+        photo.scaleType = ImageView.ScaleType.CENTER_CROP
+        prof.addView(photo, LinearLayout.LayoutParams(dp(52), dp(52)))
+        val who = LinearLayout(this); who.orientation = LinearLayout.VERTICAL
+        who.addView(text("Forkan Mahmud", 17f, true))
+        who.addView(text("WinCare Pro · Free", 12f, false, MUTED))
+        val wp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        wp.leftMargin = dp(12)
+        prof.addView(who, wp)
+        menu.addView(prof, lp(bottom = 12))
+        listOf(
+            "🖥️  This PC" to { openThisPc() },
+            "🧹  PC Cleaner" to { openPcTool("PC Cleaner", "🧹",
+                "Cleaning runs on the PC in WinCare Pro. Live PC status is below.") },
+            "📦  App Manager" to { openAppManager() },
+            "💾  Drive Cleaner" to { openPcTool("Drive Cleaner", "💾",
+                "Drive cleanup runs on the PC with preview first. Live PC status is below.") },
+            "🩺  PC Health" to { openPcTool("PC Health", "🩺",
+                "Live health signals from your PC are below.") },
+            "📱  Mobile Control" to { openMobileControl() },
+            "📤  Send Files" to { openSendFiles() },
+            "⚙️  Settings" to { openSettings() },
+            "ℹ️  About" to { showAbout { showDesktop() } }
+        ).forEach { (label, act) ->
+            menu.addView(button(label, CARD2) { layer.visibility = View.GONE; act() }, lp(bottom = 6))
+        }
+        menu.addView(text("PC power", 13f, true, MUTED), lp(top = 6, bottom = 6))
+        if (token.isNotEmpty() && host.isNotEmpty()) {
+            menu.addView(row(
+                button("🔒 Lock", BLUE) { layer.visibility = View.GONE; powerAction("lock", "Lock") },
+                button("🌙 Sleep", CARD2) { layer.visibility = View.GONE; confirmPower("sleep", "Sleep") }
+            ), lp(bottom = 6))
+            menu.addView(row(
+                button("↻ Restart", Color.parseColor("#D97706")) {
+                    layer.visibility = View.GONE; confirmPower("restart", "Restart") },
+                button("⏻ Shut down", RED) {
+                    layer.visibility = View.GONE; confirmPower("shutdown", "Shutdown") }
+            ))
+        } else {
+            menu.addView(text("Pair with your PC first (Mobile Control) to use power options.",
+                13f, false, MUTED))
+        }
+        val mp = FrameLayout.LayoutParams(
+            (resources.displayMetrics.widthPixels * 0.86f).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START)
+        mp.setMargins(dp(8), 0, 0, dp(68))
+        val menuScroll = ScrollView(this); menuScroll.addView(menu)
+        layer.addView(menuScroll, mp)
+        layer.visibility = View.VISIBLE
+    }
+
+    private fun openMobileControl() {
+        if (token.isNotEmpty() && host.isNotEmpty()) showControl()
+        else openWindow("Mobile Control", "📱", pairingView())
+    }
+
+    private fun statusCardInto(root: LinearLayout) {
+        val c = card()
+        c.addView(text("PC status", 16f, true), lp(bottom = 6))
+        if (token.isEmpty() || host.isEmpty()) {
+            c.addView(text("Not connected. Pair first from Mobile Control, then this shows live PC data.",
+                14f, false, MUTED))
+            c.addView(button("📱 Pair with PC", GREEN) { openMobileControl() }, lp(top = 10))
+        } else {
+            val st = text("Loading status from $host:$port …", 14f, false, MUTED)
+            statusView = st
+            c.addView(st)
+            c.addView(button("↻ Refresh", CARD2) { loadStatus() }, lp(top = 10))
+        }
+        root.addView(c, lp(bottom = 12))
+    }
+
+    private fun openPcTool(title: String, icon: String, note: String) {
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.addView(text("$icon $title", 20f, true), lp(bottom = 8))
+        root.addView(text(note, 14f, false, MUTED), lp(bottom = 12))
+        statusCardInto(root)
+        root.addView(button("📱 Open Mobile Control", BLUE) { openMobileControl() })
+        openWindow(title, icon, root)
+        loadStatus()
+    }
+
+    private fun openThisPc() {
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.addView(text("🖥️ This PC", 20f, true), lp(bottom = 8))
+        statusCardInto(root)
+        val c = card()
+        c.addView(text("Connection", 16f, true), lp(bottom = 6))
+        c.addView(text(
+            if (token.isNotEmpty()) "Paired with $host:$port\nDevice: ${prefs.getString("device_name", "Android phone")}"
+            else "Not paired yet.", 14f, false, MUTED))
+        if (token.isNotEmpty()) {
+            c.addView(button("📱 Mobile Control (full-screen)", GREEN) { showControl() }, lp(top = 10))
+            c.addView(button("Disconnect / Unpair", RED) {
+                AlertDialog.Builder(this)
+                    .setTitle("Disconnect?")
+                    .setMessage("Removes the pairing token from this phone. Other settings stay saved.")
+                    .setPositiveButton("Disconnect") { _, _ ->
+                        token = ""; prefs.edit().remove("token").apply(); showDesktop()
+                    }
+                    .setNegativeButton("Keep connected", null).show()
+            }, lp(top = 8))
+        } else {
+            c.addView(button("📱 Pair with PC", GREEN) { openMobileControl() }, lp(top = 10))
+        }
+        root.addView(c)
+        openWindow("This PC", "🖥️", root)
+        loadStatus()
+    }
+
+    private fun openAppManager() {
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.addView(text("📦 App Manager", 20f, true), lp(bottom = 8))
+        if (token.isEmpty() || host.isEmpty()) {
+            root.addView(text("Connect first: pair with your PC from Mobile Control to see and manage its apps.",
+                14f, false, MUTED), lp(bottom = 12))
+            root.addView(button("📱 Pair with PC", GREEN) { openMobileControl() })
+        } else {
+            val launchCard = card()
+            launchCard.addView(text("Launch apps", 16f, true), lp(bottom = 8))
+            val hsv = HorizontalScrollView(this); hsv.isHorizontalScrollBarEnabled = false
+            val launchBox = LinearLayout(this); launchBox.orientation = LinearLayout.HORIZONTAL
+            launchBox.addView(text("Loading…", 14f, false, MUTED))
+            hsv.addView(launchBox); launchersBox = launchBox
+            launchCard.addView(hsv)
+            root.addView(launchCard, lp(bottom = 12))
+            val appsCard = card()
+            val head = LinearLayout(this); head.orientation = LinearLayout.HORIZONTAL
+            head.gravity = Gravity.CENTER_VERTICAL
+            head.addView(text("Running apps on PC", 16f, true), lp(0, weight = 1f))
+            head.addView(button("↻ Refresh", CARD2) { loadApps(); loadLaunchers() })
+            appsCard.addView(head, lp(bottom = 8))
+            val aBox = LinearLayout(this); aBox.orientation = LinearLayout.VERTICAL
+            aBox.addView(text("Loading…", 14f, false, MUTED))
+            appsBox = aBox
+            appsCard.addView(aBox)
+            root.addView(appsCard)
+        }
+        openWindow("App Manager", "📦", root)
+        loadApps(); loadLaunchers()
+    }
+
+    private fun openSettings() {
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.addView(text("⚙️ Settings", 20f, true), lp(bottom = 12))
+        val c = card()
+        c.addView(text("Connection", 16f, true), lp(bottom = 6))
+        c.addView(text("PC: ${if (host.isEmpty()) "—" else "$host:$port"}\n" +
+            "Paired: ${if (token.isNotEmpty()) "yes" else "no"}\n" +
+            "Device name: ${prefs.getString("device_name", Build.MODEL ?: "Android phone")}",
+            14f, false, MUTED))
+        c.addView(button("📱 Mobile Control / Pairing", BLUE) { openMobileControl() }, lp(top = 10))
+        if (token.isNotEmpty()) c.addView(button("Disconnect / Unpair", RED) {
+            token = ""; prefs.edit().remove("token").apply(); showDesktop()
+            toast("Disconnected. Settings kept.", true)
+        }, lp(top = 8))
+        root.addView(c, lp(bottom = 12))
+        val about = card()
+        about.addView(text("WinCare Pro 0.1.0", 16f, true), lp(bottom = 6))
+        about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
+            "Updates install over the old version and keep your pairing and settings.",
+            14f, false, MUTED))
+        about.addView(button("ℹ️ About", CARD2) { showAbout { showDesktop() } }, lp(top = 10))
+        root.addView(about)
+        openWindow("Settings", "⚙️", root)
+    }
+
+    // ---------- About (same content as the desktop About page, WinCare subtitle) ----------
+    private fun openLink(url: String) {
+        try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+        catch (e: Exception) { toast("Could not open link", true) }
+    }
+
+    private fun showAbout(back: () -> Unit) {
+        aboutOpen = true
+        polling = false; screenGeneration++
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.addView(text("About", 26f, true))
+        root.addView(text("WinCare Pro — Clean • Optimize • Control.", 14f, false, MUTED), lp(top = 2, bottom = 14))
+
+        val prof = card()
+        val photo = ImageView(this)
+        photo.setImageResource(R.drawable.forkan)
+        photo.scaleType = ImageView.ScaleType.CENTER_CROP
+        photo.contentDescription = "Forkan Mahmud"
+        val photoLp = LinearLayout.LayoutParams(dp(150), dp(190))
+        photoLp.gravity = Gravity.CENTER_HORIZONTAL
+        prof.addView(photo, photoLp)
+        prof.addView(text("Forkan Mahmud 🇧🇩", 22f, true, Color.WHITE, Gravity.CENTER), lp(top = 10))
+        prof.addView(text("Local SEO Service Provider · SEO Consultant · SaaS Tool Developer",
+            14f, true, MUTED, Gravity.CENTER), lp(top = 4))
+        prof.addView(text("📍 Currently working in Oman", 14f, false, MUTED, Gravity.CENTER), lp(top = 4, bottom = 12))
+        prof.addView(row(
+            button("Facebook", Color.parseColor("#1877F2")) { openLink("https://www.facebook.com/Forkan.Mahmud.SEO") },
+            button("Instagram", Color.parseColor("#E1306C")) { openLink("https://www.instagram.com/forkan.mahmud.30/") },
+            button("LinkedIn", Color.parseColor("#0A66C2")) { openLink("https://om.linkedin.com/in/forkan-mahmud-seo") }
+        ), lp(bottom = 8))
+        prof.addView(row(
+            button("Email", Color.parseColor("#EA4335")) { openLink("mailto:info@forkanmahmud.com") },
+            button("WhatsApp", Color.parseColor("#25D366")) { openLink("https://wa.me/96872899228") }
+        ))
+        root.addView(prof, lp(bottom = 14))
+
+        val bd = LinearLayout(this); bd.orientation = LinearLayout.VERTICAL
+        bd.background = rounded(GREEN_DARK, 16)
+        bd.setPadding(dp(16), dp(14), dp(16), dp(14))
+        bd.addView(text("🇧🇩 Bangladesh", 17f, true))
+        bd.addView(text("Proudly from Feni District, Bangladesh.", 14f), lp(top = 4))
+        root.addView(bd, lp(bottom = 14))
+
+        val aboutMe = card()
+        aboutMe.addView(text("About Me", 18f, true), lp(bottom = 8))
+        aboutMe.addView(text("Hello! I’m Forkan Mahmud, a Local SEO Service Provider, SEO Consultant, " +
+            "and SaaS Tool Developer. I help businesses improve their local search visibility, organic " +
+            "search performance, and attract potential customers through strategic, data-driven SEO.", 14f))
+        aboutMe.addView(text("I specialize in Local SEO, Google Business Profile optimization, Semantic SEO, " +
+            "Entity SEO, Technical SEO, and SEO strategy. I also develop SaaS tools designed to simplify SEO " +
+            "audits, improve workflows, and make website optimization more efficient.", 14f), lp(top = 8))
+        root.addView(aboutMe, lp(bottom = 14))
+
+        val what = card()
+        what.addView(text("What I Do", 18f, true), lp(bottom = 8))
+        listOf(
+            "Local SEO Services" to "Google Business Profile optimization, local rankings, local search visibility, and business growth.",
+            "SEO Consulting" to "SEO audits, technical analysis, Semantic SEO, Entity SEO, and strategic recommendations.",
+            "SaaS Tool Development" to "Building practical SEO tools that make analysis and optimization easier."
+        ).forEach { (title, desc) ->
+            val inner = LinearLayout(this); inner.orientation = LinearLayout.VERTICAL
+            inner.background = rounded(CARD2, 12)
+            inner.setPadding(dp(14), dp(10), dp(14), dp(10))
+            inner.addView(text(title, 15f, true))
+            inner.addView(text(desc, 13f, false, MUTED), lp(top = 3))
+            what.addView(inner, lp(bottom = 8))
+        }
+        root.addView(what, lp(bottom = 14))
+
+        val roots = card()
+        roots.addView(text("My Roots", 18f, true), lp(bottom = 8))
+        roots.addView(text("Bangladesh is my home country, and I am proud of my Bangladeshi identity. " +
+            "I am currently working in Oman, with my roots in Feni District, Bangladesh.", 14f))
+        root.addView(roots, lp(bottom = 14))
+
+        val touch = card()
+        touch.addView(text("Get in Touch", 18f, true), lp(bottom = 8))
+        listOf(
+            Triple("Email", "info@forkanmahmud.com", "mailto:info@forkanmahmud.com"),
+            Triple("WhatsApp", "+968 7289 9228", "https://wa.me/96872899228"),
+            Triple("Location", "Bahla, Ad Dakhiliyah, Oman", "https://maps.app.goo.gl/whw5Y6YkjLGLQ8fN9"),
+            Triple("Website", "https://www.forkanmahmud.com/", "https://www.forkanmahmud.com/")
+        ).forEach { (label, value, url) ->
+            val r = LinearLayout(this); r.orientation = LinearLayout.HORIZONTAL
+            r.addView(text(label, 14f, true, MUTED), lp(0, weight = 0.9f))
+            val v = text(value, 14f, false, Color.parseColor("#7DD3FC"))
+            v.setOnClickListener { openLink(url) }
+            r.addView(v, lp(0, weight = 1.6f))
+            touch.addView(r, lp(bottom = 8))
+        }
+        root.addView(touch, lp(bottom = 14))
+
+        root.addView(button("← Back", BLUE) { back() })
+        root.addView(text("WinCare Pro 0.1.0 · Free for everyone — no license, no activation.",
+            12f, false, MUTED, Gravity.CENTER), lp(top = 14))
+        if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
+    }
+}

@@ -1,0 +1,79 @@
+#!/bin/bash
+# WinCare Pro Android manual build: aapt2 -> kotlinc -> d8 -> zipalign -> apksigner.
+# No Gradle/AndroidX needed. Requires: Android SDK (platforms/android-34,
+# build-tools/34.0.0), a JDK 17, and kotlinc (PATH, $KOTLINC, or /tmp/kotlinc).
+# Release signing: reads ~/workspace/wincare-signing/keystore.properties
+# (storeFile/storePassword/keyAlias/keyPassword) if present; the keystore and
+# passwords live OUTSIDE this repo and must never be committed (public repo).
+# Same package + same signing key every release => install-over-old keeps data.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SDK="${ANDROID_SDK:-$HOME/workspace/android-sdk}"
+export JAVA_HOME="${JAVA_HOME:-$SDK/jdk}"
+export PATH="$JAVA_HOME/bin:$PATH"
+BT="$SDK/build-tools/34.0.0"
+AJAR="$SDK/platforms/android-34/android.jar"
+APP="$HERE/app/src/main"
+OUT="$HERE/build"
+VERSION_NAME="0.1.0"
+VERSION_CODE=2
+
+KOTLINC="${KOTLINC:-$(command -v kotlinc || true)}"
+[ -z "$KOTLINC" ] && [ -x /tmp/kotlinc/bin/kotlinc ] && KOTLINC=/tmp/kotlinc/bin/kotlinc
+[ -n "$KOTLINC" ] || { echo "kotlinc not found (set KOTLINC)"; exit 1; }
+KOTLIN_HOME="$(dirname "$(dirname "$KOTLINC")")"
+STDLIB="$KOTLIN_HOME/lib/kotlin-stdlib.jar"
+[ -f "$STDLIB" ] || { echo "kotlin-stdlib.jar not found next to kotlinc"; exit 1; }
+
+rm -rf "$OUT"; mkdir -p "$OUT/flat" "$OUT/gen" "$OUT/classes" "$OUT/dex"
+# About photo is stored in the public repo as base64 text
+# (assets/forkan.jpg.b64); decode it into res/ when the JPG is absent
+# (fresh CI clone). Local checkouts with the JPG already present keep it.
+PHOTO="$APP/res/drawable-nodpi/forkan.jpg"
+if [ ! -f "$PHOTO" ] && [ -f "$HERE/../assets/forkan.jpg.b64" ]; then
+  mkdir -p "$(dirname "$PHOTO")"
+  base64 -d "$HERE/../assets/forkan.jpg.b64" > "$PHOTO"
+  echo "Decoded About photo from assets/forkan.jpg.b64"
+fi
+"$BT/aapt2" compile --dir "$APP/res" -o "$OUT/flat/res.zip"
+"$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$AJAR" --manifest "$APP/AndroidManifest.xml" \
+  --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
+  --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
+  --auto-add-overlay "$OUT/flat/res.zip"
+
+"$KOTLINC" -classpath "$AJAR" -jvm-target 17 -d "$OUT/classes" \
+  $(find "$APP/java" "$OUT/gen" -name "*.kt" -o -name "*.java")
+
+"$BT/d8" --lib "$AJAR" --min-api 26 --output "$OUT/dex" \
+  $(find "$OUT/classes" -name "*.class") "$STDLIB"
+
+cp "$OUT/unsigned.apk" "$OUT/with-dex.apk"
+(cd "$OUT/dex" && zip -q "$OUT/with-dex.apk" classes.dex)
+"$BT/zipalign" -f 4 "$OUT/with-dex.apk" "$OUT/aligned.apk"
+
+APK="$OUT/WinCare-Pro-$VERSION_NAME.apk"
+PROPS="$HOME/workspace/wincare-signing/keystore.properties"
+if [ -f "$PROPS" ]; then
+  get_prop() { grep -E "^$1=" "$PROPS" | head -1 | cut -d= -f2-; }
+  KS_FILE="$(get_prop storeFile)"; KS_ALIAS="$(get_prop keyAlias)"
+  export WINCARE_KS_PASS="$(get_prop storePassword)"
+  export WINCARE_KEY_PASS="$(get_prop keyPassword)"
+  "$BT/apksigner" sign --ks "$KS_FILE" --ks-key-alias "$KS_ALIAS" \
+    --ks-pass env:WINCARE_KS_PASS --key-pass env:WINCARE_KEY_PASS \
+    --out "$APK" "$OUT/aligned.apk"
+  unset WINCARE_KS_PASS WINCARE_KEY_PASS
+  echo "Signed: RELEASE keystore ($KS_FILE)"
+else
+  echo "WARNING: no release keystore properties; signing with a throwaway debug key"
+  keytool -genkeypair -keystore "$OUT/debug.keystore" -storepass android -keypass android \
+    -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 3650 \
+    -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+  "$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android \
+    --key-pass pass:android --out "$APK" "$OUT/aligned.apk"
+  echo "Signed: DEBUG"
+fi
+
+"$BT/apksigner" verify --verbose "$APK" | head -4
+"$BT/aapt2" dump badging "$APK" | head -4
+ls -l "$APK"; sha256sum "$APK"
+echo "APK: $APK"

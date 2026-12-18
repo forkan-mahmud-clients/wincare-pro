@@ -1,0 +1,89 @@
+# WinCare Pro
+
+**Clean • Optimize • Control** — free Windows PC cleaner + Android mobile
+remote by Forkan Mahmud. No license, no activation, no paid plan: everyone
+downloads and uses all features free.
+
+## What it does
+- **Dashboard** — formula-based PC health score, live CPU/RAM/disk, junk
+  summary, mobile status, recent activity.
+- **PC Cleaner** — junk scan by category with sizes; clean moves files to
+  **quarantine** (preview → confirm → restore anytime), never permanent
+  delete. Personal folders, system files and browser passwords/history are
+  never touched.
+- **RAM Booster** — real process/RAM view with the same clear badges as
+  Startup: 🔴 Essential (do not close: Windows core, Defender, drivers,
+  print spooler; locked), 🟡 Keep if using (browsers, Word/VS Code/
+  Photoshop, Zoom/Teams, WhatsApp, sync apps, Docker/OBS — closing may
+  lose unsaved work), 🟢 Unnecessary (safe to close, no problem: Spotify,
+  Discord, Steam/game launchers, Adobe/Office updaters, Skype, iTunes,
+  Grammarly, Xbox/Phone Link/Widgets, printer helpers…), ⚪ Unknown
+  (check first — never labelled safe). Summary cards show how many
+  unnecessary apps are running and how much RAM they use; filters, a
+  one-click "Close all unnecessary apps" (never touches
+  Essential/Keep-if-using/Unknown), and honest memory refresh (no fake
+  "RAM cleared" claims). Closing only frees RAM — it never deletes or
+  uninstalls an app.
+- **App Manager** — installed apps with size and estimated last-used,
+  unused-app filter, uninstall via each app's own uninstaller.
+- **Startup** — its own menu: every program that starts with Windows gets a
+  clear badge — 🔴 Essential (keep ON: security, audio/graphics/touchpad
+  drivers; protected entries locked), 🟡 Recommended (keep ON if you use
+  it: OneDrive/Google Drive sync, WhatsApp, Docker, Grammarly…), 🟢 Safe to
+  OFF (no problem: Spotify, Discord, Steam, Teams, Adobe/Office updaters,
+  browser auto-launch, printer helpers…), ⚪ Unknown (check before turning
+  off — never labelled safe). Each row shows why, plus current RAM use.
+  Summary cards, filters, reversible ON/OFF switches and a one-click
+  "Turn OFF all safe ones" (never touches Essential/Recommended/Unknown).
+- **Drive Cleaner** — all-drive overview + duplicate finder (content hash,
+  one copy always kept, chosen copies quarantined).
+- **PC Health** — documented score formula with deduction breakdown,
+  detailed checks, system information.
+- **Mobile Control** — control the PC from the Android app on home Wi-Fi:
+  live screen, tap/hold/drag/two-finger scroll, keyboard, power, apps.
+  Pairing uses a 6-digit one-time code; each phone gets a revocable token.
+  No password, no public tunnel, no link file.
+- **Send Files (phone ⇄ PC)** — two-way file transfer when the phone is
+  paired: pick any files in the Android app (Send Files icon) and they land
+  in `Downloads/WinCare Received` on the PC; on the PC use Mobile Control →
+  "Send file to phone" and the phone downloads automatically into
+  `Downloads/WinCare`. Direct on home Wi-Fi, no cloud/internet hop, raw
+  binary streaming with 1 MiB buffers (no base64/compression), live MB/s +
+  ETA on both sides, cancel supported, never overwrites (auto-rename
+  `name (1).ext`), 10 GB limit per file. Live-screen polling pauses during
+  a transfer so the file gets all the bandwidth. Real speed is bounded by
+  Wi-Fi — 5 GHz is much faster than 2.4 GHz. PC→phone files queue for up
+  to 24 h if the phone is away; only paired phones can send/receive.
+- **About** — same About page as The Hunter Pro.
+
+## Updates never lose user data
+All user data (settings, pairing devices, quarantine + restore list, logs)
+lives outside the install folder (`%LOCALAPPDATA%\WinCarePro` on Windows,
+app-private storage on Android with the same package + signing key).
+Installer upgrades in place and never touches it; settings migrate with
+automatic backup and rollback. See `RELEASE_CHECKLIST.md`.
+
+## Run (development)
+```bash
+pip install -r requirements.txt
+PYTHONPATH=src python3 app_entry.py            # GUI
+PYTHONPATH=src python3 app_entry.py scan       # CLI scan (read-only)
+PYTHONPATH=src python3 app_entry.py health
+```
+
+## Tests
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## Build
+- Windows: GitHub Actions `windows-latest` runs tests, builds the app with
+  PyInstaller (PySide6 GUI), smoke-tests it, and compiles the Inno Setup
+  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.1.0.exe`.
+- Android: `android/build.sh` (aapt2 → kotlinc → d8 → zipalign →
+  apksigner) → `WinCare Pro Mobile 0.1.0.apk`, release-signed with the
+  keystore kept outside this public repo. CI compile-checks Android only.
+
+Design: `DESIGN_SPEC.md` + `design/`. Product plan: `PRODUCT_BLUEPRINT.md`.
+Original-script audit: `FULL_SCRIPT_AUDIT.md` (originals stay local, never
+pushed to the public repo).
