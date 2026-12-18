@@ -41,12 +41,31 @@ class CleanItem:
         return asdict(self)
 
 
-def _iter_files(root: Path):
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+def _iter_files(root: Path, stats: dict | None = None):
+    def _on_error(exc: OSError) -> None:
+        if stats is not None:
+            stats["skipped"] = stats.get("skipped", 0) + 1
+            if isinstance(exc, PermissionError):
+                stats["needs_admin"] = True
+
+    for dirpath, dirnames, filenames in os.walk(
+        root, followlinks=False, onerror=_on_error
+    ):
+        kept = []
+        for d in dirnames:
+            try:
+                if not os.path.islink(os.path.join(dirpath, d)):
+                    kept.append(d)
+            except OSError as exc:
+                _on_error(exc)
+        dirnames[:] = kept
         for name in filenames:
             fp = Path(dirpath) / name
-            if fp.is_symlink():
+            try:
+                if fp.is_symlink():
+                    continue
+            except OSError as exc:
+                _on_error(exc)
                 continue
             yield fp
 
@@ -56,22 +75,65 @@ def target_roots(target: ScanTarget) -> list[Path]:
     root = Path(os.path.expandvars(target.path))
     if target.browser_cache:
         roots: list[Path] = []
-        if root.is_dir():
-            for child in sorted(root.iterdir()):
+        try:
+            children = sorted(root.iterdir()) if root.is_dir() else []
+        except OSError:
+            children = []
+        for child in children:
+            try:
                 if child.is_dir() and not child.is_symlink() and (
                     child.name == "Default" or child.name.startswith("Profile ")
                 ):
                     roots.extend(child / s for s in BROWSER_CACHE_SUBS)
+            except OSError:
+                continue
         roots.extend(root / s for s in BROWSER_ROOT_SUBS)
-        return [r for r in roots if r.exists()]
-    return [root] if root.exists() else []
+        out = []
+        for r in roots:
+            try:
+                if r.exists():
+                    out.append(r)
+            except OSError:
+                continue
+        return out
+    try:
+        return [root] if root.exists() else []
+    except OSError:
+        # Exists but inaccessible (e.g. ServiceProfiles): hand the root
+        # back so collect/scan can count it as skipped/needs-admin
+        # instead of silently pretending it is not there.
+        return [root]
 
 
-def collect_items(target: ScanTarget, min_age_days: int = 0) -> list[CleanItem]:
+def collect_items_with_stats(
+    target: ScanTarget, min_age_days: int = 0
+) -> tuple[list[CleanItem], dict]:
+    """Collect cleanable items; never raises on inaccessible paths.
+
+    Returns (items, {"skipped": n, "needs_admin": bool}).
+    """
     items: list[CleanItem] = []
+    stats: dict = {"skipped": 0, "needs_admin": False}
     cutoff = time.time() - min_age_days * 86400 if min_age_days else None
     for root in target_roots(target):
-        candidates = [root] if root.is_file() else list(_iter_files(root))
+        try:
+            is_file = root.is_file()
+        except OSError as exc:
+            stats["skipped"] += 1
+            if isinstance(exc, PermissionError):
+                stats["needs_admin"] = True
+            continue
+        candidates = [root] if is_file else list(_iter_files(root, stats))
+        if not is_file and not candidates:
+            # Root exists but yielded nothing: probe it so an
+            # inaccessible root (WinError 5) is counted, not silent.
+            try:
+                next(os.scandir(root), None)
+            except PermissionError:
+                stats["skipped"] += 1
+                stats["needs_admin"] = True
+            except OSError:
+                pass
         for fp in candidates:
             if target.key == "thumb_cache" and not (
                 fp.name.lower().startswith(("thumbcache", "iconcache"))
@@ -79,12 +141,19 @@ def collect_items(target: ScanTarget, min_age_days: int = 0) -> list[CleanItem]:
                 continue
             try:
                 st = fp.stat()
-            except OSError:
+            except OSError as exc:
+                stats["skipped"] += 1
+                if isinstance(exc, PermissionError):
+                    stats["needs_admin"] = True
                 continue
             if cutoff and st.st_mtime > cutoff:
                 continue
             items.append(CleanItem(str(fp), st.st_size, target.key, target.label))
-    return items
+    return items, stats
+
+
+def collect_items(target: ScanTarget, min_age_days: int = 0) -> list[CleanItem]:
+    return collect_items_with_stats(target, min_age_days)[0]
 
 
 def _manifest_path() -> Path:
@@ -102,7 +171,11 @@ def _read_manifest() -> list[dict]:
     if not path.exists():
         return []
     entries = []
-    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    for line in text.splitlines():
         line = line.strip()
         if line:
             try:
@@ -138,6 +211,7 @@ def quarantine_items(items: list[CleanItem], allowed_roots: list[Path] | None = 
     ensure_data_dir()
     qdir = data_dir() / "quarantine"
     moved, skipped, freed = 0, 0, 0
+    failures: list[dict] = []
     roots = [Path(r).resolve() for r in allowed_roots] if allowed_roots else None
     for item in items:
         src = Path(item.path)
@@ -154,7 +228,8 @@ def quarantine_items(items: list[CleanItem], allowed_roots: list[Path] | None = 
             entry_id = uuid.uuid4().hex[:16]
             dest = qdir / f"{entry_id}__{src.name}"
             shutil.move(str(src), str(dest))
-            _append_manifest({
+            try:
+                _append_manifest({
                 "id": entry_id,
                 "original": str(src),
                 "quarantine": str(dest),
@@ -162,15 +237,22 @@ def quarantine_items(items: list[CleanItem], allowed_roots: list[Path] | None = 
                 "target_key": item.target_key,
                 "target_label": item.target_label,
                 "at": int(time.time()),
-                "restored": False,
-            })
+                    "restored": False,
+                })
+            except OSError:
+                pass  # file is quarantined even if manifest append failed
             moved += 1
             freed += item.size
-        except OSError:
+        except OSError as exc:
             skipped += 1
+            if len(failures) < 50:
+                failures.append({"path": str(src), "error": str(exc),
+                                 "needs_admin": isinstance(exc, PermissionError)})
     if moved:
         log_activity(f"Cleaned {moved} file(s), {freed} bytes moved to quarantine")
-    return {"moved": moved, "skipped": skipped, "freed_bytes": freed}
+    return {"moved": moved, "skipped": skipped, "freed_bytes": freed,
+            "failures": failures,
+            "needs_admin": any(f["needs_admin"] for f in failures)}
 
 
 def quarantine_entries(include_restored: bool = False) -> list[dict]:
@@ -187,12 +269,15 @@ def restore_entry(entry_id: str) -> bool:
             continue
         src = Path(entry["quarantine"])
         dest = Path(entry["original"])
-        if not src.exists():
+        try:
+            if not src.exists():
+                return False
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():  # never overwrite a newer file
+                dest = dest.with_name(dest.stem + ".restored" + dest.suffix)
+            shutil.move(str(src), str(dest))
+        except OSError:
             return False
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists():  # never overwrite a newer file
-            dest = dest.with_name(dest.stem + ".restored" + dest.suffix)
-        shutil.move(str(src), str(dest))
         entry["restored"] = True
         entry["restored_to"] = str(dest)
         _write_manifest(entries)

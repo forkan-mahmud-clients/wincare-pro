@@ -170,12 +170,16 @@ def installed_apps() -> list[InstalledApp]:
                                     pass
                             # Last-used estimate from main exe access time.
                             exe = (record.get("DisplayIcon") or "").split(",")[0].strip('"')
-                            if exe and Path(exe).is_file():
-                                from datetime import datetime, timezone
+                            if exe:
+                                try:
+                                    if Path(exe).is_file():
+                                        from datetime import datetime, timezone
 
-                                ts = Path(exe).stat().st_atime
-                                record["LastAccessTime"] = datetime.fromtimestamp(
-                                    ts, timezone.utc).isoformat()
+                                        ts = Path(exe).stat().st_atime
+                                        record["LastAccessTime"] = datetime.fromtimestamp(
+                                            ts, timezone.utc).isoformat()
+                                except OSError:
+                                    pass  # inaccessible exe: no estimate, keep app
                             records.append(record)
                     except OSError:
                         continue
@@ -236,13 +240,20 @@ def startup_items() -> list[StartupItem]:
         (winreg.HKEY_LOCAL_MACHINE,
          Path(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup")),
     ):
-        if folder.is_dir():
-            for entry in sorted(folder.iterdir()):
-                if entry.is_file() and entry.name != "desktop.ini":
-                    item = make_startup_item("Folder", entry.name, str(entry),
-                                             enabled(hive, "StartupFolder", entry.name))
-                    item.command = f"{'HKCU' if hive == winreg.HKEY_CURRENT_USER else 'HKLM'}|StartupFolder|{entry}"
-                    items.append(item)
+        try:
+            entries = sorted(folder.iterdir()) if folder.is_dir() else []
+        except OSError:
+            entries = []
+        for entry in entries:
+            try:
+                is_file = entry.is_file()
+            except OSError:
+                continue
+            if is_file and entry.name != "desktop.ini":
+                item = make_startup_item("Folder", entry.name, str(entry),
+                                         enabled(hive, "StartupFolder", entry.name))
+                item.command = f"{'HKCU' if hive == winreg.HKEY_CURRENT_USER else 'HKLM'}|StartupFolder|{entry}"
+                items.append(item)
     return items
 
 
@@ -270,4 +281,35 @@ def set_startup_enabled(item: StartupItem, on: bool) -> bool:
         item.enabled = on
         return True
     except OSError:
+        return False
+
+
+# ------------------------------------------------------------------ admin
+def is_admin() -> bool:
+    if not IS_WINDOWS:
+        return False
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def restart_as_admin() -> bool:
+    """Relaunch this app elevated (UAC prompt). False if not possible."""
+    if not IS_WINDOWS or is_admin():
+        return False
+    try:
+        import ctypes
+        exe = sys.executable
+        params = " ".join(f'"{a}"' for a in sys.argv[1:])
+        # Frozen (PyInstaller) exe relaunches itself; dev run relaunches python.
+        if getattr(sys, "frozen", False):
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+        else:
+            script = os.path.abspath(sys.argv[0])
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", exe, f'"{script}" {params}', None, 1)
+        return int(rc) > 32
+    except Exception:
         return False

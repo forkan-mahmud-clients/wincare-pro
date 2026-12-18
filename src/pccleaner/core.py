@@ -29,6 +29,8 @@ class ScanResult:
     total_bytes: int = 0
     errors: int = 0
     note: str = ""
+    skipped: int = 0        # items skipped (no permission / vanished)
+    needs_admin: bool = False  # part of this category needs Administrator
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -80,57 +82,116 @@ def is_blocked_path(path: str | Path) -> bool:
     return any(_contains(parts, frag) for frag in BLOCKED_FRAGMENTS)
 
 
+def _safe_stat(path: Path):
+    """stat() that never raises. Returns (stat_or_None, error_or_None)."""
+    try:
+        return path.stat(), None
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:  # PermissionError (WinError 5) included
+        return None, exc
+
+
 def scan_target(target: ScanTarget) -> ScanResult:
-    """Read-only scan: count files and bytes, never follow symlinks."""
+    """Read-only scan: count files and bytes, never follow symlinks.
+
+    NEVER raises on inaccessible paths. Windows system locations such as
+    DeliveryOptimization cache under ServiceProfiles deny access to
+    non-admin users (WinError 5); those items are counted as skipped,
+    the category is flagged needs_admin, and scanning continues.
+    """
     root = Path(os.path.expandvars(target.path))
     result = ScanResult(
         key=target.key,
         label=target.label,
         path=str(root),
         category=target.category,
-        exists=root.exists(),
+        exists=False,
         note=target.note,
     )
-    if not result.exists:
+
+    def note_error(exc: OSError) -> None:
+        result.errors += 1
+        result.skipped += 1
+        if isinstance(exc, PermissionError):
+            result.needs_admin = True
+
+    st, err = _safe_stat(root)
+    if err is not None:
+        # Path exists (or may exist) but we cannot even stat it.
+        result.exists = True
+        note_error(err)
         return result
-    if target.browser_cache:
-        # Count cache subfolders of each profile only. Passwords, cookies,
-        # history and logins in the profile are never scanned or offered.
-        sub_names = (
-            "Cache", "Code Cache", "GPUCache", "DawnCache",
-            "Service Worker/CacheStorage", "Service Worker/ScriptCache",
-        )
-        roots: list[Path] = []
-        for child in sorted(root.iterdir()) if root.is_dir() else []:
-            if child.is_dir() and not child.is_symlink() and (
-                child.name == "Default" or child.name.startswith("Profile ")
-            ):
-                roots.extend(child / s for s in sub_names)
-        roots.extend(root / s for s in ("ShaderCache", "GrShaderCache", "GraphiteDawnCache"))
-        for sub_root in roots:
-            sub = scan_target(ScanTarget(target.key, target.label, str(sub_root), target.category))
-            result.file_count += sub.file_count
-            result.total_bytes += sub.total_bytes
-            result.errors += sub.errors
+    if st is None:
         return result
-    if root.is_file() and not root.is_symlink():
-        result.file_count = 1
-        result.total_bytes = root.stat().st_size
-        return result
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        # Do not descend into symlinked directories.
-        dirnames[:] = [
-            d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
-        ]
-        for name in filenames:
-            fp = os.path.join(dirpath, name)
+    result.exists = True
+    try:
+        if target.browser_cache:
+            # Count cache subfolders of each profile only. Passwords,
+            # cookies, history and logins are never scanned or offered.
+            sub_names = (
+                "Cache", "Code Cache", "GPUCache", "DawnCache",
+                "Service Worker/CacheStorage", "Service Worker/ScriptCache",
+            )
+            roots: list[Path] = []
             try:
-                if os.path.islink(fp):
+                children = sorted(root.iterdir())
+            except OSError as exc:
+                note_error(exc)
+                children = []
+            for child in children:
+                try:
+                    is_profile = child.is_dir() and not child.is_symlink() and (
+                        child.name == "Default" or child.name.startswith("Profile ")
+                    )
+                except OSError as exc:
+                    note_error(exc)
                     continue
-                result.total_bytes += os.path.getsize(fp)
-                result.file_count += 1
-            except OSError:
-                result.errors += 1
+                if is_profile:
+                    roots.extend(child / s for s in sub_names)
+            roots.extend(root / s for s in ("ShaderCache", "GrShaderCache", "GraphiteDawnCache"))
+            for sub_root in roots:
+                sub = scan_target(ScanTarget(target.key, target.label, str(sub_root), target.category))
+                result.file_count += sub.file_count
+                result.total_bytes += sub.total_bytes
+                result.errors += sub.errors
+                result.skipped += sub.skipped
+                result.needs_admin = result.needs_admin or sub.needs_admin
+            return result
+        import stat as _stat
+        if _stat.S_ISREG(st.st_mode):
+            try:
+                if root.is_symlink():
+                    return result
+            except OSError as exc:
+                note_error(exc)
+                return result
+            result.file_count = 1
+            result.total_bytes = st.st_size
+            return result
+        for dirpath, dirnames, filenames in os.walk(
+            root, followlinks=False, onerror=note_error
+        ):
+            # Do not descend into symlinked directories.
+            kept = []
+            for d in dirnames:
+                try:
+                    if not os.path.islink(os.path.join(dirpath, d)):
+                        kept.append(d)
+                except OSError as exc:
+                    note_error(exc)
+            dirnames[:] = kept
+            for name in filenames:
+                fp = os.path.join(dirpath, name)
+                try:
+                    if os.path.islink(fp):
+                        continue
+                    result.total_bytes += os.path.getsize(fp)
+                    result.file_count += 1
+                except OSError as exc:
+                    note_error(exc)
+    except OSError as exc:  # last-resort guard: a scan must never abort
+        note_error(exc)
     return result
 
 
@@ -269,22 +330,35 @@ def find_duplicates(
     by_size: dict[int, list[Path]] = {}
     for root in roots:
         root = Path(root)
-        if not root.exists():
+        try:
+            if not root.exists():
+                continue
+        except OSError:
             continue
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            dirnames[:] = [
-                d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
-            ]
-            for name in filenames:
-                fp = Path(dirpath) / name
-                try:
-                    if fp.is_symlink():
+        try:
+            for dirpath, dirnames, filenames in os.walk(
+                root, followlinks=False, onerror=lambda _e: None
+            ):
+                kept = []
+                for d in dirnames:
+                    try:
+                        if not os.path.islink(os.path.join(dirpath, d)):
+                            kept.append(d)
+                    except OSError:
                         continue
-                    size = fp.stat().st_size
-                except OSError:
-                    continue
-                if size >= min_size:
-                    by_size.setdefault(size, []).append(fp)
+                dirnames[:] = kept
+                for name in filenames:
+                    fp = Path(dirpath) / name
+                    try:
+                        if fp.is_symlink():
+                            continue
+                        size = fp.stat().st_size
+                    except OSError:
+                        continue
+                    if size >= min_size:
+                        by_size.setdefault(size, []).append(fp)
+        except OSError:
+            continue
     groups: dict[str, DuplicateGroup] = {}
     for size, paths in by_size.items():
         if len(paths) < 2:
@@ -313,7 +387,12 @@ def find_duplicates(
 
 
 def health_snapshot(path: str | Path = ".") -> dict:
-    usage = shutil.disk_usage(path)
+    try:
+        usage = shutil.disk_usage(path)
+    except OSError:
+        return {"disk_total_bytes": 0, "disk_used_bytes": 0,
+                "disk_free_bytes": 0, "disk_free_percent": 0.0,
+                "cpu_count": os.cpu_count()}
     snap = {
         "disk_total_bytes": usage.total,
         "disk_used_bytes": usage.used,

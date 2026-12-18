@@ -29,10 +29,13 @@ from .about import (
 )
 from .apps import unused_apps
 from .cleaner import (
-    CleanItem, collect_items, purge_expired, quarantine_entries,
-    quarantine_items, restore_entry, target_roots,
+    CleanItem, collect_items, collect_items_with_stats, purge_expired,
+    quarantine_entries, quarantine_items, restore_entry, target_roots,
 )
-from .core import default_windows_targets, find_duplicates, is_blocked_path, scan_target
+from .core import (
+    ScanResult, default_windows_targets, find_duplicates, is_blocked_path,
+    scan_target,
+)
 from .health import health_score
 from . import file_transfer as ft
 from .remote_server import RemoteServer, lan_ip
@@ -43,50 +46,170 @@ from .processes import (
 from .startup import BADGES, ESSENTIAL, RECOMMENDED, SAFE, UNKNOWN, safe_to_disable
 from .storage import load_settings, log_activity, recent_activity, save_settings
 from .windows_api import (
-    IS_WINDOWS, close_process, drives, installed_apps, launch_uninstall,
-    refresh_memory, set_startup_enabled, startup_items, system_info,
-    top_processes,
+    IS_WINDOWS, close_process, drives, installed_apps, is_admin,
+    launch_uninstall, refresh_memory, restart_as_admin, set_startup_enabled,
+    startup_items, system_info, top_processes,
 )
 
-NAVY = "#071633"
-CARD = "#0d2148"
-CARD2 = "#10295c"
-BLUE = "#1a6bff"
-GREEN = "#22c55e"
-TEXT = "#e8eefc"
-MUTED = "#93a7d4"
+# Plain-words explanation per cleaner category: what happens if cleaned.
+# Everything moves to quarantine first and can be restored either way.
+CLEAN_EXPLANATIONS = {
+    "user_temp": "Temporary files apps left behind. Safe to clean; "
+                 "anything still needed is recreated.",
+    "windows_temp": "Windows temporary files. Safe to clean; "
+                    "recreated automatically when needed.",
+    "update_cache": "Downloaded Windows Update files. Windows may "
+                    "re-download them; only clean if you are not "
+                    "mid-update.",
+    "crash_dumps": "Crash report files. Safe to clean; only useful "
+                   "for diagnosing past crashes.",
+    "thumb_cache": "Thumbnail pictures for Explorer. They rebuild "
+                   "themselves automatically.",
+    "crash_reports": "App crash report files. Safe to clean.",
+    "delivery_opt": "Windows Update sharing cache. It rebuilds itself; "
+                    "this folder needs Administrator permission.",
+    "recent_docs_cache": "Clears the Recent items shortcut list only. "
+                         "Your documents themselves are never touched.",
+    "wer_user": "Windows error report files. Safe to clean.",
+    "inet_cache": "Internet Explorer / system web cache. "
+                  "Rebuilds itself automatically.",
+    "npm_cache": "npm package download cache. Packages re-download "
+                 "when a project needs them.",
+    "electron_cache": "Electron download cache. Re-downloads when "
+                      "an app needs it.",
+    "electron_builder_cache": "electron-builder cache. Re-downloads "
+                              "when building an app.",
+    "playwright_cache": "Playwright test browsers. They re-download "
+                        "when a script needs them (large download).",
+    "chrome_cache": "Chrome cache only — passwords, history and "
+                    "logins are never touched. Cache rebuilds itself.",
+    "edge_cache": "Edge cache only — passwords, history and logins "
+                  "are never touched. Cache rebuilds itself.",
+    "brave_cache": "Brave cache only — passwords, history and logins "
+                   "are never touched. Cache rebuilds itself.",
+}
+
+
+# Recommendation per category: (delete_recommended, one-line plain reason).
+# The app decides so the user never has to. "Keep" = cleaning it would
+# slow his next build/work more than the space is worth.
+CLEAN_RECOMMENDATIONS = {
+    "user_temp": (True, "Temporary junk — safe to delete"),
+    "windows_temp": (True, "Temporary junk — safe to delete"),
+    "update_cache": (True, "Old update downloads — re-downloads if needed"),
+    "crash_dumps": (True, "Old crash reports — not needed"),
+    "thumb_cache": (True, "Thumbnails rebuild themselves"),
+    "crash_reports": (True, "Old crash reports — not needed"),
+    "delivery_opt": (True, "Rebuilds itself"),
+    "recent_docs_cache": (True, "Only clears Recent list — documents untouched"),
+    "wer_user": (True, "Old error reports — not needed"),
+    "inet_cache": (True, "System web cache — rebuilds itself"),
+    "npm_cache": (False, "Keep — re-download slows your next build"),
+    "electron_cache": (False, "Keep — re-download slows your next build"),
+    "electron_builder_cache": (False, "Keep — re-download slows your next build"),
+    "playwright_cache": (True, "Big test browsers — re-download only if needed"),
+    "chrome_cache": (True, "Cache only — passwords/logins untouched"),
+    "edge_cache": (True, "Cache only — passwords/logins untouched"),
+    "brave_cache": (True, "Cache only — passwords/logins untouched"),
+}
+
+
+def recommendation(target, result=None) -> tuple[bool, str]:
+    """(delete_recommended, reason). Needs-admin overrides to Keep."""
+    if result is not None and getattr(result, "needs_admin", False):
+        return False, "Needs Administrator — use the admin button above"
+    return CLEAN_RECOMMENDATIONS.get(
+        target.key,
+        (target.category == "safe",
+         "Safe to delete" if target.category == "safe"
+         else "Keep for now"))
+
+
+def recommended_pairs(pairs):
+    """Scan pairs the app recommends cleaning (has junk, delete=yes)."""
+    return [(t, r) for t, r in pairs
+            if r.total_bytes > 0 and recommendation(t, r)[0]]
+
+
+def safety_label(target, result=None) -> str:
+    delete, reason = recommendation(target, result)
+    if result is not None and getattr(result, "needs_admin", False):
+        return f"🔒 Keep for now — {reason}"
+    return (f"✅ Delete — recommended · {reason}" if delete
+            else f"⏸ Keep for now · {reason}")
+
+
+# Palette matched to Forkan Mahmud's supplied design screens:
+# bright deep-navy gradient, royal-blue cards with glowing borders,
+# green primary actions, white headings, high-contrast secondary text.
+NAVY = "#04122e"
+NAVY2 = "#0a2a63"
+CARD = "#0b2f66"
+CARD2 = "#123a7a"
+BORDER = "#2f6fd0"
+BLUE = "#1479ff"
+GREEN = "#12c95c"
+TEXT = "#ffffff"
+MUTED = "#c3d7ff"
 
 STYLE = f"""
-QMainWindow, QWidget {{ background: {NAVY}; color: {TEXT};
-  font-family: 'Segoe UI', sans-serif; font-size: 14px; }}
-QFrame.card {{ background: {CARD}; border: 1px solid #1d3a75;
-  border-radius: 14px; }}
-QPushButton {{ background: {BLUE}; color: white; border: none;
-  border-radius: 10px; padding: 10px 18px; font-weight: 700; }}
-QPushButton:hover {{ background: #2f7dff; }}
-QPushButton.green {{ background: {GREEN}; color: #052e12; }}
-QPushButton.green:hover {{ background: #34d399; }}
-QPushButton.ghost {{ background: {CARD2}; color: {TEXT}; }}
-QPushButton.nav {{ background: transparent; color: {MUTED};
-  text-align: left; padding: 9px 16px; border-radius: 10px; }}
-QPushButton.nav:hover {{ background: {CARD2}; color: {TEXT}; }}
-QPushButton.nav[active="true"] {{ background: {BLUE}; color: white; }}
-QLabel {{ background: transparent; }}
-QLabel.h1 {{ font-size: 30px; font-weight: 800; }}
-QLabel.h2 {{ font-size: 19px; font-weight: 800; }}
-QLabel.muted {{ color: {MUTED}; }}
-QLabel.big {{ font-size: 34px; font-weight: 800; }}
-QTableWidget {{ background: {CARD}; border: 1px solid #1d3a75;
-  border-radius: 10px; gridline-color: #1d3a75; }}
-QHeaderView::section {{ background: {CARD2}; color: {TEXT}; border: none;
-  padding: 8px; font-weight: 700; }}
-QLineEdit, QComboBox, QSpinBox {{ background: {CARD2}; border: 1px solid #1d3a75;
-  border-radius: 8px; padding: 8px; color: {TEXT}; }}
-QProgressBar {{ background: {CARD2}; border-radius: 7px; height: 14px;
-  text-align: center; color: white; }}
-QProgressBar::chunk {{ background: {GREEN}; border-radius: 7px; }}
-QScrollArea {{ border: none; }}
-QCheckBox {{ spacing: 8px; }}
+QMainWindow, QWidget#central {{ background: qlineargradient(x1:0, y1:0,
+  x2:1, y2:1, stop:0 #03102b, stop:0.55 #07255c, stop:1 #0a3d8f); }}
+QWidget {{ background: transparent; color: {TEXT};
+  font-family: 'Segoe UI', sans-serif; font-size: 15px; }}
+QFrame.card {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+  stop:0 #0e3776, stop:1 #082653);
+  border: 1px solid {BORDER}; border-radius: 16px; }}
+QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+  stop:0 #2b8cff, stop:1 #0b5fe0); color: white; border: none;
+  border-radius: 12px; padding: 12px 20px; font-size: 15px;
+  font-weight: 700; }}
+QPushButton:hover {{ background: #3d9bff; }}
+QPushButton:disabled {{ background: #33507e; color: #9db8e8; }}
+QPushButton.green {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+  stop:0 #22e06c, stop:1 #09a844); color: white; }}
+QPushButton.green:hover {{ background: #2bee7d; }}
+QPushButton.ghost {{ background: #143a7d; color: {TEXT};
+  border: 1px solid {BORDER}; }}
+QPushButton.ghost:hover {{ background: #1b4b9e; }}
+QPushButton.nav {{ background: transparent; color: #e6efff;
+  text-align: left; padding: 12px 16px; border-radius: 12px;
+  font-size: 16px; font-weight: 600; }}
+QPushButton.nav:hover {{ background: #123a7a; color: white; }}
+QPushButton.nav[active="true"] {{
+  background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+  stop:0 #1e90ff, stop:1 #0b5fe0); color: white; font-weight: 800; }}
+QLabel {{ background: transparent; color: {TEXT}; }}
+QLabel.h1 {{ font-size: 34px; font-weight: 800; color: white; }}
+QLabel.h2 {{ font-size: 20px; font-weight: 800; color: white; }}
+QLabel.muted {{ color: {MUTED}; font-size: 14px; }}
+QLabel.big {{ font-size: 38px; font-weight: 800; color: white; }}
+QTableWidget {{ background: #082653; alternate-background-color: #0d3370;
+  border: 1px solid {BORDER}; border-radius: 12px;
+  gridline-color: #1e4a8a; color: {TEXT}; font-size: 15px;
+  selection-background-color: #1479ff; selection-color: white; }}
+QTableWidget::item {{ padding: 6px 8px; }}
+QHeaderView::section {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+  stop:0 #1555b8, stop:1 #0b3a85); color: white; border: none;
+  padding: 10px 8px; font-size: 15px; font-weight: 800; }}
+QLineEdit, QComboBox, QSpinBox {{ background: #0d3370;
+  border: 1px solid {BORDER}; border-radius: 10px; padding: 10px;
+  color: {TEXT}; font-size: 15px; }}
+QProgressBar {{ background: #0d3370; border: 1px solid {BORDER};
+  border-radius: 8px; height: 18px; text-align: center; color: white;
+  font-weight: 700; }}
+QProgressBar::chunk {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+  stop:0 #12c95c, stop:1 #2b8cff); border-radius: 8px; }}
+QScrollArea {{ border: none; background: transparent; }}
+QScrollBar:vertical {{ background: #07255c; width: 12px; border-radius: 6px; }}
+QScrollBar::handle:vertical {{ background: #2f6fd0; border-radius: 6px; }}
+QCheckBox {{ spacing: 8px; font-size: 15px; color: {TEXT}; }}
+QCheckBox::indicator {{ width: 22px; height: 22px; border-radius: 6px;
+  border: 2px solid {BORDER}; background: #0d3370; }}
+QCheckBox::indicator:checked {{ background: {BLUE}; border-color: {BLUE}; }}
+QDialog {{ background: #07255c; }}
+QToolTip {{ background: #0b2f66; color: white; border: 1px solid {BORDER};
+  padding: 8px; font-size: 14px; }}
 """
 
 
@@ -101,7 +224,10 @@ def fmt_bytes(n: float) -> str:
 def card(layout=None) -> QFrame:
     frame = QFrame()
     frame.setProperty("class", "card")
-    frame.setLayout(layout or QVBoxLayout())
+    lay = layout or QVBoxLayout()
+    lay.setContentsMargins(18, 16, 18, 16)
+    lay.setSpacing(10)
+    frame.setLayout(lay)
     return frame
 
 
@@ -144,7 +270,14 @@ class RingWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         rect = self.rect().adjusted(14, 14, -14, -14)
-        painter.setPen(QColor("#1d3a75"))
+        # soft glow under the ring, like the design screens
+        glow = painter.pen()
+        glow.setWidth(26)
+        glow.setColor(QColor(18, 201, 92, 60))
+        painter.setPen(glow)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawArc(rect, 90 * 16, -int(360 * 16 * self.score / 100))
+        painter.setPen(QColor("#1e4a8a"))
         painter.setBrush(Qt.NoBrush)
         pen = painter.pen()
         pen.setWidth(14)
@@ -155,8 +288,13 @@ class RingWidget(QWidget):
         painter.setPen(pen)
         painter.drawArc(rect, 90 * 16, -int(360 * 16 * self.score / 100))
         painter.setPen(QColor(TEXT))
-        painter.setFont(QFont("Segoe UI", 30, QFont.Bold))
-        painter.drawText(rect, Qt.AlignCenter, f"{self.score}%")
+        painter.setFont(QFont("Segoe UI", 32, QFont.Bold))
+        painter.drawText(rect.adjusted(0, -14, 0, 0), Qt.AlignCenter,
+                         f"{self.score}%")
+        painter.setFont(QFont("Segoe UI", 11, QFont.Bold))
+        painter.setPen(QColor(MUTED))
+        painter.drawText(rect.adjusted(0, 34, 0, 0), Qt.AlignCenter,
+                         "PC Health")
 
 
 PAGES = ["Dashboard", "PC Cleaner", "RAM Booster", "App Manager",
@@ -177,6 +315,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1024, 720)
 
         central = QWidget()
+        central.setObjectName("central")
         root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.addWidget(self._sidebar())
@@ -194,6 +333,10 @@ class MainWindow(QMainWindow):
             scroll.setWidgetResizable(True)
             scroll.setWidget(build())
             self.stack.addWidget(scroll)
+        for table in self.findChildren(QTableWidget):
+            table.setAlternatingRowColors(True)
+            table.verticalHeader().setVisible(False)
+            table.verticalHeader().setDefaultSectionSize(38)
         right.addWidget(self.stack, 1)
         right.addWidget(self._status_strip())
         root.addLayout(right, 1)
@@ -204,10 +347,18 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ chrome
     def _sidebar(self) -> QWidget:
         box = QWidget()
-        box.setFixedWidth(230)
-        box.setStyleSheet(f"background:#050f26;")
+        box.setFixedWidth(248)
+        box.setStyleSheet(
+            "background: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+            " stop:0 #041a42, stop:1 #020c22);"
+            " border-right: 1px solid #1e4a8a;")
         lay = QVBoxLayout(box)
-        lay.addWidget(label("🛡 WinCare Pro", "h2"))
+        lay.setContentsMargins(14, 18, 14, 14)
+        lay.setSpacing(6)
+        logo = QLabel('🛡 <span style="color:white;">WinCare</span> '
+                      '<span style="color:#22e06c;">Pro</span>')
+        logo.setStyleSheet("font-size:27px; font-weight:800;")
+        lay.addWidget(logo)
         lay.addWidget(label("Clean • Optimize • Control", "muted"))
         lay.addSpacing(14)
         self.nav_buttons = []
@@ -223,7 +374,7 @@ class MainWindow(QMainWindow):
         promo.setMinimumHeight(160)
         promo.layout().addWidget(label("🚀 Keep Your PC in Top Shape!"))
         promo.layout().addWidget(label("WinCare Pro is free for everyone.", "muted"))
-        free = QPushButton("Free — all features unlocked")
+        free = QPushButton("✓ Free for everyone")
         free.setProperty("class", "green")
         free.clicked.connect(lambda: self.show_page(9))
         promo.layout().addWidget(free)
@@ -252,7 +403,11 @@ class MainWindow(QMainWindow):
 
     def _status_strip(self) -> QWidget:
         strip = QFrame()
-        strip.setStyleSheet("background:#0a2e1a;border-radius:10px;")
+        strip.setStyleSheet(
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
+            " stop:0 #063d24, stop:1 #0a5c36);"
+            " border: 1px solid #12c95c; border-radius: 12px;"
+            " padding: 4px 10px;")
         lay = QHBoxLayout(strip)
         self.status_label = label("🛡 Your PC is protected — cleaning always previews first and quarantines, never permanently deletes.")
         lay.addWidget(self.status_label)
@@ -266,8 +421,15 @@ class MainWindow(QMainWindow):
         self.page_title.setText(PAGES[index])
         for i, btn in enumerate(self.nav_buttons):
             btn.setProperty("active", "true" if i == index else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            if i == index:
+                btn.setStyleSheet(
+                    "background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
+                    " stop:0 #1e90ff, stop:1 #0b5fe0); color: white;"
+                    " text-align: left; padding: 12px 16px;"
+                    " border-radius: 12px; font-size: 16px;"
+                    " font-weight: 800;")
+            else:
+                btn.setStyleSheet("")
         refresh = {0: self.refresh_dashboard, 2: self.refresh_ram,
                    3: self.refresh_apps, 4: self.refresh_startup,
                    5: self.refresh_drive, 6: self.refresh_health,
@@ -275,10 +437,13 @@ class MainWindow(QMainWindow):
         if index in refresh:
             refresh[index]()
 
-    def run_async(self, fn, on_done):
+    def run_async(self, fn, on_done, on_failed=None):
         worker = Worker(fn)
         worker.done.connect(on_done)
-        worker.failed.connect(lambda msg: QMessageBox.warning(self, "WinCare Pro", msg))
+        if on_failed is not None:
+            worker.failed.connect(on_failed)
+        else:
+            worker.failed.connect(lambda msg: QMessageBox.warning(self, "WinCare Pro", msg))
         worker.finished.connect(lambda: self._workers.remove(worker) if worker in self._workers else None)
         self._workers.append(worker)
         worker.start()
@@ -313,18 +478,31 @@ class MainWindow(QMainWindow):
 
         lay.addWidget(label("Quick Tools", "h2"))
         tools = QHBoxLayout()
-        for name, desc, page_i in (
-            ("🧹 PC Cleaner", "Remove junk & temporary files", 1),
-            ("⚡ RAM Booster", "See what uses your RAM", 2),
-            ("🧩 App Manager", "Uninstall & manage apps", 3),
-            ("🚀 Startup", "What starts with Windows", 4),
-            ("💽 Drive Cleaner", "Clean all drives + duplicates", 5),
-            ("💓 PC Health", "Monitor your system", 6),
+        for name, desc, page_i, c1, c2 in (
+            ("🧹 PC Cleaner", "Remove junk & temporary files", 1,
+             "#1e90ff", "#0b5fe0"),
+            ("⚡ RAM Booster", "Free up RAM for better speed", 2,
+             "#16c95c", "#07873a"),
+            ("🧩 App Manager", "Uninstall & manage apps", 3,
+             "#9b3dff", "#6d1fd1"),
+            ("🚀 Startup", "What starts with Windows", 4,
+             "#ff8a1e", "#e05e00"),
+            ("💽 Drive Cleaner", "Clean all drives + duplicates", 5,
+             "#ffb01e", "#e07f00"),
+            ("💓 PC Health", "Monitor your system", 6,
+             "#0fc4a8", "#078a78"),
         ):
             tool = card()
+            tool.setStyleSheet(
+                "QFrame.card { background: qlineargradient(x1:0, y1:0,"
+                f" x2:1, y2:1, stop:0 {c1}, stop:1 {c2});"
+                " border: none; border-radius: 16px; }")
             tool.layout().addWidget(label(name, "h2"))
-            tool.layout().addWidget(label(desc, "muted"))
+            tool.layout().addWidget(label(desc))
             btn = QPushButton("Open →")
+            btn.setStyleSheet(
+                "background: rgba(255,255,255,0.25); color: white;"
+                " border: 1px solid rgba(255,255,255,0.6);")
             btn.clicked.connect(lambda _=False, i=page_i: self.show_page(i))
             tool.layout().addWidget(btn)
             tools.addWidget(tool)
@@ -393,12 +571,30 @@ class MainWindow(QMainWindow):
         self.scan_btn.clicked.connect(self.start_scan)
         row.addWidget(self.scan_btn)
         self.clean_btn = QPushButton("🧹 Clean Selected")
+        self.clean_btn.setProperty("class", "ghost")
+        self.clean_btn.setToolTip("Advanced: clean exactly the ticked rows")
         self.clean_btn.clicked.connect(self.clean_selected)
         row.addWidget(self.clean_btn)
+        self.clean_rec_btn = QPushButton("🧹 Clean Recommended")
+        self.clean_rec_btn.setProperty("class", "green")
+        self.clean_rec_btn.setStyleSheet(
+            "font-size:17px; padding:14px 26px;")
+        self.clean_rec_btn.setToolTip(
+            "One click: cleans everything marked ✅ Delete — recommended")
+        self.clean_rec_btn.clicked.connect(self.clean_recommended)
+        row.addWidget(self.clean_rec_btn)
         restore_btn = QPushButton("↩ Quarantine / Restore")
         restore_btn.setProperty("class", "ghost")
         restore_btn.clicked.connect(self.show_quarantine)
         row.addWidget(restore_btn)
+        self.admin_btn = QPushButton("🛡 Restart as Administrator")
+        self.admin_btn.setProperty("class", "ghost")
+        self.admin_btn.setToolTip(
+            "Some Windows cache folders (e.g. Delivery Optimization) "
+            "can only be read with Administrator permission.")
+        self.admin_btn.clicked.connect(self._restart_as_admin)
+        self.admin_btn.setVisible(False)
+        row.addWidget(self.admin_btn)
         row.addStretch(1)
         lay.addLayout(row)
         self.scan_progress = QProgressBar()
@@ -408,13 +604,40 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.scan_summary)
         self.clean_table = QTableWidget(0, 5)
         self.clean_table.setHorizontalHeaderLabels(
-            ["Clean", "Category", "Files", "Size", "Safety"])
-        self.clean_table.horizontalHeader().setStretchLastSection(True)
+            ["Clean", "Category", "Files", "Size", "Recommendation"])
+        self.clean_table.setWordWrap(True)
+        self.clean_table.verticalHeader().setVisible(False)
+        header = self.clean_table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.clean_table.setColumnWidth(0, 56)
+        self.clean_table.setColumnWidth(1, 300)
+        self.clean_table.setColumnWidth(2, 70)
+        self.clean_table.setColumnWidth(3, 100)
         lay.addWidget(self.clean_table)
+        lay.addWidget(label(
+            "You don't need to decide: ✅ Delete — recommended rows are "
+            "pre-ticked and the green Clean Recommended button cleans "
+            "exactly those. ⏸ Keep for now rows stay untouched. Ticking "
+            "rows yourself is optional (advanced). Everything moves to "
+            "quarantine first and can be restored.", "muted"))
         lay.addWidget(label("Safety: preview before cleaning • quarantine with restore • "
                             "personal folders and system files are never touched • "
                             "browser passwords/history are never scanned.", "muted"))
         return page
+
+    def _restart_as_admin(self):
+        if restart_as_admin():
+            QApplication.quit()
+        else:
+            QMessageBox.information(
+                self, "WinCare Pro",
+                "Could not restart as Administrator. Right-click the "
+                "WinCare Pro icon and choose 'Run as administrator'.")
 
     def start_scan(self):
         self.scan_btn.setEnabled(False)
@@ -423,11 +646,22 @@ class MainWindow(QMainWindow):
         self.scan_summary.setText("Scanning your PC…")
 
         def work():
+            # A scan must NEVER abort or popup because one category is
+            # inaccessible (WinError 5 on ServiceProfiles etc.): skip
+            # that category, count it, keep scanning the rest.
             results = []
             for target in default_windows_targets():
                 if is_blocked_path(target.path):
                     continue
-                result = scan_target(target)
+                try:
+                    result = scan_target(target)
+                except Exception as exc:  # belt and braces
+                    result = ScanResult(
+                        key=target.key, label=target.label,
+                        path=target.path, category=target.category,
+                        exists=True, errors=1, skipped=1,
+                        needs_admin=isinstance(exc, PermissionError),
+                        note=target.note)
                 results.append((target, result))
             return results
 
@@ -440,23 +674,90 @@ class MainWindow(QMainWindow):
             self.clean_table.setRowCount(len(results))
             for i, (target, result) in enumerate(results):
                 check = QCheckBox()
-                check.setChecked(result.total_bytes > 0 and target.category == "safe")
+                check.setChecked(
+                    result.total_bytes > 0
+                    and recommendation(target, result)[0])
+                if result.needs_admin and result.total_bytes == 0:
+                    check.setEnabled(False)
+                explain = CLEAN_EXPLANATIONS.get(target.key, target.note or "")
+                tip = f"{target.label}\n{result.path}"
+                if explain:
+                    tip += f"\n\n{explain}"
+                if result.needs_admin:
+                    tip += ("\n\nWindows blocked part of this folder "
+                            "(no permission). Restart as Administrator "
+                            "to scan/clean it fully.")
+                check.setToolTip(tip)
                 self.clean_table.setCellWidget(i, 0, check)
-                self.clean_table.setItem(i, 1, QTableWidgetItem(target.label))
-                self.clean_table.setItem(i, 2, QTableWidgetItem(str(result.file_count)))
-                self.clean_table.setItem(i, 3, QTableWidgetItem(fmt_bytes(result.total_bytes)))
-                self.clean_table.setItem(i, 4, QTableWidgetItem(
-                    "✓ Safe" if target.category == "safe" else "⚠ Check first"))
+                for col, text in (
+                    (1, target.label),
+                    (2, str(result.file_count)),
+                    (3, fmt_bytes(result.total_bytes)),
+                    (4, safety_label(target, result)),
+                ):
+                    item = QTableWidgetItem(text)
+                    item.setToolTip(tip)
+                    if col == 4:
+                        from PySide6.QtGui import QBrush
+                        colour = ("#ffb01e" if result.needs_admin else
+                                  "#2bee7d" if recommendation(target, result)[0]
+                                  else "#ffd166")
+                        item.setForeground(QBrush(QColor(colour)))
+                        f = item.font()
+                        f.setBold(True)
+                        item.setFont(f)
+                    if col == 1:
+                        f = item.font()
+                        f.setBold(True)
+                        item.setFont(f)
+                    self.clean_table.setItem(i, col, item)
+                self.clean_table.setRowHeight(i, 46)
             total_files = sum(r.file_count for _t, r in results)
-            self.scan_summary.setText(
-                f"Junk found: {fmt_bytes(self.junk_bytes)} in {total_files} files. "
-                "Tick categories, then Clean Selected.")
+            skipped = sum(r.skipped for _t, r in results)
+            admin_cats = [t.label for t, r in results if r.needs_admin]
+            rec = recommended_pairs(results)
+            rec_bytes = sum(r.total_bytes for _t, r in rec)
+            self.clean_rec_btn.setText(
+                f"🧹 Clean Recommended ({fmt_bytes(rec_bytes)})")
+            self.clean_rec_btn.setEnabled(rec_bytes > 0)
+            summary = (f"Junk found: {fmt_bytes(self.junk_bytes)} in "
+                       f"{total_files} files. Recommended to clean: "
+                       f"{fmt_bytes(rec_bytes)} — just press the green "
+                       "button.")
+            if skipped:
+                summary += f" {skipped} items skipped (no permission)."
+            if admin_cats:
+                summary += (" Needs Administrator: "
+                            + ", ".join(admin_cats) + ".")
+            self.scan_summary.setText(summary)
+            self.admin_btn.setVisible(bool(admin_cats) and not is_admin())
             self.settings["last_scan_at"] = int(__import__("time").time())
             save_settings(self.settings)
-            log_activity(f"Scan found {fmt_bytes(self.junk_bytes)} junk")
+            log_activity(f"Scan found {fmt_bytes(self.junk_bytes)} junk"
+                         + (f", {skipped} skipped" if skipped else ""))
             self.refresh_dashboard()
 
-        self.run_async(work, done)
+        def failed(msg):
+            # Never a modal popup for a scan failure; reset the page.
+            self.scan_btn.setEnabled(True)
+            self.scan_progress.setVisible(False)
+            self.scan_summary.setText(
+                "Scan could not finish. Press Scan Now to try again.")
+
+        self.run_async(work, done, on_failed=failed)
+
+    def clean_recommended(self):
+        pairs = getattr(self, "_scan_pairs", [])
+        if not pairs:
+            QMessageBox.information(self, "WinCare Pro", "Run a scan first.")
+            return
+        chosen = [t for t, _r in recommended_pairs(pairs)]
+        if not chosen:
+            QMessageBox.information(
+                self, "WinCare Pro",
+                "Nothing recommended to clean right now. Your PC is tidy!")
+            return
+        self._clean_categories(chosen)
 
     def clean_selected(self):
         pairs = getattr(self, "_scan_pairs", [])
@@ -471,18 +772,29 @@ class MainWindow(QMainWindow):
         if not chosen:
             QMessageBox.information(self, "WinCare Pro", "Tick at least one category.")
             return
+        self._clean_categories(chosen)
+
+    def _clean_categories(self, chosen):
         min_age = int(self.settings.get("temp_min_age_days", 1))
 
         def collect():
             items, roots = [], []
+            skipped, needs_admin = 0, False
             for target in chosen:
                 age = min_age if target.key in ("user_temp", "windows_temp") else 0
-                items.extend(collect_items(target, min_age_days=age))
+                try:
+                    found, stats = collect_items_with_stats(
+                        target, min_age_days=age)
+                except Exception:
+                    found, stats = [], {"skipped": 1, "needs_admin": False}
+                items.extend(found)
+                skipped += stats.get("skipped", 0)
+                needs_admin = needs_admin or stats.get("needs_admin", False)
                 roots.extend(target_roots(target))
-            return items, roots
+            return items, roots, skipped, needs_admin
 
         def preview(collected):
-            items, roots = collected
+            items, roots, skipped, needs_admin = collected
             total = sum(i.size for i in items)
             names = "\n".join(f"• {t.label}" for t in chosen)
             answer = QMessageBox.question(
@@ -490,7 +802,10 @@ class MainWindow(QMainWindow):
                 f"Move {len(items)} files ({fmt_bytes(total)}) to quarantine?\n\n{names}\n\n"
                 "Nothing is permanently deleted. You can restore from "
                 "Quarantine / Restore for "
-                f"{self.settings.get('quarantine_retention_days', 30)} days.")
+                f"{self.settings.get('quarantine_retention_days', 30)} days."
+                + (f"\n\n{skipped} items will be skipped (no permission"
+                   + (", needs Administrator" if needs_admin else "")
+                   + ")." if skipped else ""))
             if answer != QMessageBox.Yes:
                 return
 
@@ -505,7 +820,9 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(
                     self, "WinCare Pro",
                     f"Cleaned {result['moved']} files, freed {fmt_bytes(result['freed_bytes'])}.\n"
-                    f"Skipped {result['skipped']} locked/protected files.")
+                    f"Skipped {result['skipped']} locked/protected files."
+                    + ("\nSome files need Administrator permission."
+                       if result.get("needs_admin") else ""))
                 self.start_scan()
 
             self.run_async(do_clean, cleaned)
@@ -735,7 +1052,7 @@ class MainWindow(QMainWindow):
         self.app_search.textChanged.connect(self._render_apps)
         row.addWidget(self.app_search)
         self.app_filter = QComboBox()
-        self.app_filter.addItems(["All Apps", "Unused (90+ days)", "Large Apps"])
+        self.app_filter.addItems(["All Apps", "✅ Recommended to uninstall (unused 90+ days)", "Large Apps"])
         self.app_filter.currentTextChanged.connect(self._render_apps)
         row.addWidget(self.app_filter)
         refresh = QPushButton("↻ Refresh")
@@ -744,9 +1061,10 @@ class MainWindow(QMainWindow):
         lay.addLayout(row)
         self.app_summary = label("Loading installed apps…", "muted")
         lay.addWidget(self.app_summary)
-        self.app_table = QTableWidget(0, 5)
+        self.app_table = QTableWidget(0, 6)
         self.app_table.setHorizontalHeaderLabels(
-            ["App Name", "Publisher", "Size", "Last Used (est.)", "Action"])
+            ["App Name", "Publisher", "Size", "Last Used (est.)",
+             "Recommendation", "Action"])
         self.app_table.horizontalHeader().setStretchLastSection(True)
         lay.addWidget(self.app_table)
         lay.addWidget(label("Last used is an estimate from file access time and can be "
@@ -773,14 +1091,15 @@ class MainWindow(QMainWindow):
         if query:
             apps = [a for a in apps if query in a.name.lower()]
         mode = self.app_filter.currentText() if hasattr(self, "app_filter") else "All Apps"
-        if mode.startswith("Unused"):
+        if "Recommended to uninstall" in mode:
             apps = unused_apps(apps, 90)
         elif mode.startswith("Large"):
             apps = sorted(apps, key=lambda a: -(a.size_mb or 0))
         total_mb = sum(a.size_mb or 0 for a in self._apps)
         self.app_summary.setText(
             f"{len(self._apps)} installed apps • {fmt_bytes(total_mb * 2**20)} total • "
-            f"{len(unused_apps(self._apps, 90))} unused 90+ days (estimated)")
+            f"✅ {len(unused_apps(self._apps, 90))} recommended to "
+            "uninstall (unused 90+ days, estimated)")
         self.app_table.setRowCount(len(apps))
         for i, app in enumerate(apps):
             self.app_table.setItem(i, 0, QTableWidgetItem(app.name))
@@ -790,10 +1109,18 @@ class MainWindow(QMainWindow):
             self.app_table.setItem(i, 3, QTableWidgetItem(
                 f"{app.days_unused_estimate} days ago" if app.days_unused_estimate is not None
                 else "Unknown"))
+            unused = (app.days_unused_estimate is not None
+                      and app.days_unused_estimate >= 90)
+            rec = QTableWidgetItem(
+                "✅ Safe to uninstall — unused 90+ days (est.)" if unused
+                else "⏸ Keep — used recently or unknown")
+            from PySide6.QtGui import QBrush
+            rec.setForeground(QBrush(QColor("#2bee7d" if unused else "#ffd166")))
+            self.app_table.setItem(i, 4, rec)
             btn = QPushButton("Uninstall")
             btn.setEnabled(bool(app.uninstall_command))
             btn.clicked.connect(lambda _=False, a=app: self._uninstall(a))
-            self.app_table.setCellWidget(i, 4, btn)
+            self.app_table.setCellWidget(i, 5, btn)
 
     def _uninstall(self, app):
         if QMessageBox.question(self, "Uninstall",
@@ -1041,10 +1368,16 @@ class MainWindow(QMainWindow):
                 self.dup_table.setItem(i, 2, QTableWidgetItem(fmt_bytes(size)))
             reclaim = sum(g.reclaimable_bytes for g in groups)
             self.dup_summary.setText(
-                f"{len(groups)} duplicate groups, {len(self._dup_rows)} extra copies, "
-                f"{fmt_bytes(reclaim)} reclaimable. One copy of each file is always kept.")
+                f"✅ Recommended: quarantine {len(self._dup_rows)} extra "
+                f"copies ({fmt_bytes(reclaim)}) from {len(groups)} duplicate "
+                "groups. One copy of each file is always kept — you don't "
+                "need to decide which.")
 
-        self.run_async(lambda: find_duplicates([folder], min_size=min_size), done)
+        self.run_async(
+            lambda: find_duplicates([folder], min_size=min_size), done,
+            on_failed=lambda msg: self.dup_summary.setText(
+                "Duplicate scan could not finish for that folder. "
+                "Try another folder."))
 
     def clean_dups(self):
         items = []
@@ -1065,7 +1398,9 @@ class MainWindow(QMainWindow):
         result = quarantine_items(items, allowed_roots=None)
         QMessageBox.information(self, "WinCare Pro",
                                 f"Quarantined {result['moved']} copies, "
-                                f"freed {fmt_bytes(result['freed_bytes'])}.")
+                                f"freed {fmt_bytes(result['freed_bytes'])}."
+                                + (f" Skipped {result['skipped']}."
+                                   if result["skipped"] else ""))
         self.find_dups()
 
     # ------------------------------------------------------------ health
