@@ -19,7 +19,7 @@ fi
 echo "Android SDK: $SDK"
 # Prefer a bundled JDK next to a local SDK; on CI keep setup-java's JAVA_HOME.
 if [ -x "$SDK/jdk/bin/java" ]; then export JAVA_HOME="$SDK/jdk"; fi
-[ -n "${JAVA_HOME:-}" ] && export PATH="$JAVA_HOME/bin:$PATH"
+if [ -n "${JAVA_HOME:-}" ]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
 BT="$SDK/build-tools/34.0.0"
 [ -x "$BT/aapt2" ] || BT="$(ls -d "$SDK"/build-tools/*/ 2>/dev/null | sort -V | tail -1 || true)"
 BT="${BT%/}"
@@ -35,15 +35,15 @@ VERSION_NAME="0.1.0"
 VERSION_CODE=2
 
 KOTLINC="${KOTLINC:-$(command -v kotlinc || true)}"
-[ -z "$KOTLINC" ] && [ -x /tmp/kotlinc/bin/kotlinc ] && KOTLINC=/tmp/kotlinc/bin/kotlinc
+if [ -z "$KOTLINC" ] && [ -x /tmp/kotlinc/bin/kotlinc ]; then KOTLINC=/tmp/kotlinc/bin/kotlinc; fi
 if [ -z "$KOTLINC" ]; then
   # CI runners have no kotlinc: fetch the standalone compiler once.
   echo "kotlinc not found; downloading Kotlin compiler to /tmp ..."
   curl -fsSL -o /tmp/kotlin-compiler.zip \
     https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip
   (cd /tmp && unzip -q -o kotlin-compiler.zip && mv -f kotlinc kotlinc-dl 2>/dev/null || true)
-  [ -x /tmp/kotlinc-dl/bin/kotlinc ] && KOTLINC=/tmp/kotlinc-dl/bin/kotlinc
-  [ -z "$KOTLINC" ] && [ -x /tmp/kotlinc/bin/kotlinc ] && KOTLINC=/tmp/kotlinc/bin/kotlinc
+  if [ -x /tmp/kotlinc-dl/bin/kotlinc ]; then KOTLINC=/tmp/kotlinc-dl/bin/kotlinc; fi
+  if [ -z "$KOTLINC" ] && [ -x /tmp/kotlinc/bin/kotlinc ]; then KOTLINC=/tmp/kotlinc/bin/kotlinc; fi
 fi
 [ -n "$KOTLINC" ] || { echo "kotlinc not found (set KOTLINC)"; exit 1; }
 KOTLIN_HOME="$(dirname "$(dirname "$KOTLINC")")"
