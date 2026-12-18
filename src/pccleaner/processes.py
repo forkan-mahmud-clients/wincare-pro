@@ -20,12 +20,12 @@ PROCESS_BADGES = {
     ESSENTIAL: "🔴 Essential — do not close",
     RECOMMENDED: "🟡 Keep if using",
     SAFE: "🟢 Unnecessary — safe to close",
-    UNKNOWN: "⚪ Unknown — check first",
+    UNKNOWN: "⏸ Leave it — not sure",
 }
 
 SAFE_REASON = ("Safe to close — frees RAM, app can be reopened anytime. "
                "Nothing is deleted.")
-UNKNOWN_REASON = "Not recognized — check what it is before closing it."
+UNKNOWN_REASON = "Leave it — WinCare is not sure what this is, so it stays untouched."
 
 
 @dataclass
@@ -53,7 +53,8 @@ PROTECTED_PROCESSES = {
     "searchfilterhost", "startmenuexperiencehost", "shellexperiencehost",
     "textinputhost", "ctfmon", "conhost", "smss", "spoolsv",
     "msmpeng", "securityhealthservice", "securityhealthsystray", "nissrv",
-    "mssense", "wincare pro",
+    "mssense", "wincare pro", "memcompression", "chxsmartscreen",
+    "cxaudiosvc", "dllhost",
 }
 
 # Ordered rules: (level, regex over normalized process name, reason).
@@ -66,6 +67,66 @@ _RULES: list[tuple[str, str, str]] = [
     (ESSENTIAL, r"(avast|avg|bitdefender|kaspersky|norton|eset|mcafee|"
                 r"malwarebytes|avira|trendmicro|sophos|crowdstrike|csagent)",
      "Do not close — your antivirus protection."),
+
+    # ---- 🔴 Essential: Windows system internals (real-PC sightings) ----
+    (ESSENTIAL, r"^(memcompression|memorycompression)$",
+     "Do not close — Windows memory compression; it saves RAM, "
+     "closing it is not possible and would hurt performance."),
+    (ESSENTIAL, r"^(chxsmartscreen|smartscreen)$",
+     "Do not close — Defender SmartScreen protects you from bad downloads."),
+    (ESSENTIAL, r"^(dllhost|comhost|backgroundtaskhost|taskhost|"
+                r"taskhostex|wudfhost|dasHost|dashost|ctfmon|"
+                r"applicationframehost|systemsettings|"
+                r"microsoftstore|winstore\.app|storebroker|"
+                r"lockapp|logonui|userinit|dwm|csrss|winlogon|"
+                r"lsass|services|svchost|sppsvc|trustedinstaller|"
+                r"tiworker|vssvc|searchindexer|wmiprvse|wmiadap|"
+                r"lsaiso|ngcsvc|ngctool|credentialuibroker|"
+                r"consent|fontdrvhost|sihost|smss|wininit|"
+                r"audiodg|wlanext|mpcmdrun|msmpengcp|"
+                r"securityhealth|sechealthui|defrag|chkdsk|"
+                r"mobsync|rasman|lsm|init|idle)$",
+     "Do not close — part of Windows itself."),
+    (ESSENTIAL, r"(cxaudio|conexant|smartaudio|rtkaud|realtek|"
+                r"idt|idtng|beatsaudio|dts|dolby|nahimic|waves|"
+                r"sonicstudio|creative.*audio|audiosrv)",
+     "Do not close — audio driver service; needed for sound."),
+    (ESSENTIAL, r"(igfx|igcc|intel.*(graphics|gfx|hdc|me|amt|"
+                r"management|chipset|rst|optane)|nvcontainer|"
+                r"nvdisplay|nvidia|atieclxx|atiesrxx|amdfendr|"
+                r"amd.*(driver|graphics|chipset)|radeon)",
+     "Do not close — graphics/chipset driver."),
+    (ESSENTIAL, r"(synaptics|syntpenh|syntphelper|elan|etdservice|"
+                r"touchpad|alps|fingerprint|biometric|"
+                r"validity|goodix|egistec)",
+     "Do not close — touchpad/fingerprint driver."),
+    (ESSENTIAL, r"^(dell|hp|lenovo|asus|acer|msi|toshiba|"
+                r"samsung|lg|huawei|honor).*(service|svc|support|"
+                r"diagnostic|update|driver|thermal|power|battery|"
+                r"hotkey|fn|utility|assistant|care|command|"
+                r"vantage|optimus|myasus|armoury|dragon)",
+     "Do not close — laptop maker's driver/support service."),
+    (ESSENTIAL, r"(bluetooth|bth|wifisvc|wlan|network|ethernet|"
+                r"realtek.*(network|ethernet|wifi|wireless)|"
+                r"qualcomm|atheros|broadcom|mediatek|killer)",
+     "Do not close — network/Bluetooth driver service."),
+    # ---- 🟢 Unnecessary: Phone Link / cross-device / OEM extras ----
+    (SAFE, r"^(crossdeviceservice|crossdevice|phoneexperiencehost|"
+           r"yourphone|linktowindows)$",
+     "Safe to close — Phone Link cross-device extra; reopen anytime. "
+     "Nothing is deleted."),
+    (SAFE, r"(cortana|widgets|widgetservice|newsandinterests|"
+           r"xbox|gamebar|gamingservices|gameinput|"
+           r"microsoft\.gaming|solitaire|skype|teams.*chat|"
+           r"chat\.exe|clipchamp|todo|stickynotes)",
+     SAFE_REASON),
+    # ---- 🟡 Keep if using: WebView2 + common work apps ----
+    (RECOMMENDED, r"^(msedgewebview2|webview2|msedgewebview)$",
+     "Keep — many apps (Teams, Widgets, Office) run inside WebView2; "
+     "closing it can break those apps."),
+    (RECOMMENDED, r"^(explorer|taskmgr|regedit|mmc|cmd|powershell|"
+                  r"windowsterminal|wt|conhost|windowspowershell)$",
+     "Keep if using — closing may lose your place/work."),
     # ---- 🔴 Essential: drivers ----
     (ESSENTIAL, r"(rtkaud|realtek|waves|dolby|nahimic|sonicstudio|audiodg)",
      "Do not close — needed for sound to work properly."),

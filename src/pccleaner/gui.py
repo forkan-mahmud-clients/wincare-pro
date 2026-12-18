@@ -131,6 +131,23 @@ def recommended_pairs(pairs):
             if r.total_bytes > 0 and recommendation(t, r)[0]]
 
 
+def zero_unnecessary_message(rows) -> str:
+    """Feedback when there is nothing unnecessary to close."""
+    msg = ("No unnecessary apps running — nothing to close. "
+           "Your RAM is already lean.")
+    if rows:
+        top = max(rows, key=lambda r: r.get("mb", 0))
+        if top.get("mb", 0) > 0:
+            msg += (f"\n\n{top['name']} is using "
+                    f"{fmt_bytes(top['mb'] * 2**20)} — "
+                    + ("close unused tabs to free RAM."
+                       if top["name"].lower().replace(".exe", "")
+                       in ("chrome", "msedge", "brave", "firefox")
+                       else "closing it yourself would free the most, "
+                            "if you are not using it."))
+    return msg
+
+
 def safety_label(target, result=None) -> str:
     delete, reason = recommendation(target, result)
     if result is not None and getattr(result, "needs_admin", False):
@@ -864,7 +881,7 @@ class MainWindow(QMainWindow):
             "See exactly what uses your RAM. 🔴 Essential = do not close.  "
             "🟡 Keep if using = closing may lose unsaved work.  "
             "🟢 Unnecessary = safe to close, no problem.  "
-            "⚪ Unknown = check first. Closing an app only frees RAM — it "
+            "⏸ Leave it = not sure, untouched. Closing an app only frees RAM — it "
             "does NOT delete or uninstall it (uninstall is in App Manager). "
             "“RAM boosters” that force-free memory only make Windows "
             "reload it from disk.", "muted"))
@@ -886,7 +903,7 @@ class MainWindow(QMainWindow):
         self.ram_filter = QComboBox()
         self.ram_filter.addItems(
             ["All", "🟢 Unnecessary", "🟡 Keep if using",
-             "🔴 Essential", "⚪ Unknown"])
+             "🔴 Essential", "⏸ Leave it — not sure"])
         self.ram_filter.currentTextChanged.connect(self._render_ram)
         row.addWidget(self.ram_filter)
         refresh = QPushButton("↻ Refresh list")
@@ -938,10 +955,14 @@ class MainWindow(QMainWindow):
             f"{len(safe)} apps • {fmt_bytes(safe_mb * 2**20)}")
         self.ram_cards["essential"].setText(str(counts[ESSENTIAL]))
         self.ram_cards["keep"].setText(str(counts[RECOMMENDED]))
-        self.ram_safe_btn.setEnabled(bool(safe))
+        self.ram_safe_btn.setEnabled(True)
+        self.ram_safe_btn.setText(
+            f"🟢 Close all unnecessary apps ({len(safe)})"
+            if safe else "🟢 Close all unnecessary apps (0)")
         mode = self.ram_filter.currentText()
         level_of = {"🟢 Unnecessary": SAFE, "🟡 Keep if using": RECOMMENDED,
-                    "🔴 Essential": ESSENTIAL, "⚪ Unknown": UNKNOWN}
+                    "🔴 Essential": ESSENTIAL,
+                    "⏸ Leave it — not sure": UNKNOWN}
         shown = [r for r in rows
                  if mode == "All" or r["recommendation"] == level_of.get(mode)]
         # Unnecessary first (the actionable ones), then by RAM use.
@@ -1002,8 +1023,8 @@ class MainWindow(QMainWindow):
         if not targets:
             QMessageBox.information(
                 self, "WinCare Pro",
-                "No 🟢 Unnecessary apps are running. Nothing to close — "
-                "your RAM is already lean.")
+                zero_unnecessary_message(
+                    getattr(self, "_processes", [])))
             return
         total_mb = sum(r["mb"] for r in targets)
         names = "\n".join(
@@ -1015,7 +1036,7 @@ class MainWindow(QMainWindow):
                 f"Close these {len(targets)} 🟢 Unnecessary apps and free "
                 f"about {fmt_bytes(total_mb * 2**20)} RAM?\n\n"
                 f"{names}{more}\n\n"
-                "🔴 Essential, 🟡 Keep-if-using and ⚪ Unknown apps are "
+                "🔴 Essential, 🟡 Keep-if-using and ⏸ Leave-it apps are "
                 "not touched. Closing does not delete or uninstall "
                 "anything — every app can be reopened anytime."
         ) != QMessageBox.Yes:
@@ -1023,10 +1044,12 @@ class MainWindow(QMainWindow):
         done = [r["name"] for r in targets if close_process(r["name"])]
         log_activity(f"Closed {len(done)} unnecessary apps "
                      f"(~{fmt_bytes(total_mb * 2**20)} RAM)")
+        freed_mb = sum(r["mb"] for r in targets if r["name"] in done)
         QMessageBox.information(
             self, "WinCare Pro",
-            f"Closed {len(done)} of {len(targets)} unnecessary apps. "
-            "RAM is freed; nothing was deleted.")
+            f"Closed {len(done)} of {len(targets)} unnecessary apps, "
+            f"freed ~{fmt_bytes(freed_mb * 2**20)} RAM. "
+            "Nothing was deleted — every app can be reopened anytime.")
         self.refresh_ram()
 
     def trim_memory(self):

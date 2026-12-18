@@ -19,13 +19,13 @@ PROTECTED_STARTUP = {
 ESSENTIAL = "essential"      # 🔴 keep ON — security / drivers the PC needs
 RECOMMENDED = "recommended"  # 🟡 keep ON if you use it
 SAFE = "safe"                # 🟢 safe to turn OFF — no problem
-UNKNOWN = "unknown"          # ⚪ not recognized — check before turning off
+UNKNOWN = "unknown"          # ⏸ not recognized — leave it ON
 
 BADGES = {
     ESSENTIAL: "🔴 Essential — keep ON",
     RECOMMENDED: "🟡 Recommended",
     SAFE: "🟢 Safe to OFF",
-    UNKNOWN: "⚪ Unknown — check first",
+    UNKNOWN: "⏸ Leave it — not sure",
 }
 
 
@@ -160,7 +160,7 @@ def classify_startup(name: str, exe: str = "", command: str = "",
         if re.search(pattern, haystack):
             return Recommendation(level, reason)
     return Recommendation(
-        UNKNOWN, "Not recognized — check what it is before turning it OFF.")
+        UNKNOWN, "Not recognized — leave it on — not sure what it is before turning it OFF.")
 
 
 def make_startup_item(kind: str, name: str, command: str, enabled: bool = True) -> StartupItem:

@@ -185,3 +185,40 @@ class RecommendationTests(unittest.TestCase):
                  pair("thumb_cache", 0)]
         chosen = [t.key for t, _ in recommended_pairs(pairs)]
         self.assertEqual(chosen, ["user_temp", "chrome_cache"])
+
+
+class RamClassificationTests(unittest.TestCase):
+    def test_real_pc_processes(self):
+        from pccleaner.processes import classify_process
+        from pccleaner.startup import ESSENTIAL, RECOMMENDED, SAFE, UNKNOWN
+
+        cases = {
+            "MemCompression": ESSENTIAL,
+            "CHXSmartScreen.exe": ESSENTIAL,
+            "msedgewebview2.exe": RECOMMENDED,
+            "CrossDeviceService.exe": SAFE,
+            "CxAudioSvc.exe": ESSENTIAL,
+            "dllhost.exe": ESSENTIAL,
+        }
+        for name, level in cases.items():
+            advice = classify_process(name)
+            self.assertEqual(advice.level, level, name)
+            self.assertNotIn("check first", advice.badge.lower())
+            self.assertNotIn("check first", advice.reason.lower())
+        unknown = classify_process("SomethingRandom123.exe")
+        self.assertEqual(unknown.level, UNKNOWN)
+        self.assertIn("Leave it", unknown.badge)
+
+    def test_zero_unnecessary_feedback(self):
+        try:
+            from pccleaner.gui import zero_unnecessary_message
+        except Exception:
+            self.skipTest("PySide6 unavailable")
+        msg = zero_unnecessary_message(
+            [{"name": "chrome.exe", "mb": 905},
+             {"name": "MemCompression", "mb": 411}])
+        self.assertIn("No unnecessary apps running", msg)
+        self.assertIn("chrome.exe is using", msg)
+        self.assertIn("close unused tabs", msg)
+        self.assertIn("nothing to close",
+                      zero_unnecessary_message([]).lower())
