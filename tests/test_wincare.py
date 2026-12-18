@@ -376,6 +376,12 @@ class FileTransferTests(DataDirTestCase):
                 f"http://127.0.0.1:18774/api/files/download/{row['id']}", headers=auth)
             with urllib.request.urlopen(req, timeout=10) as resp:
                 self.assertEqual(resp.read(), src.read_bytes())
+            # Server dequeues after streaming; on Windows the client can
+            # finish reading before the handler thread removes the row.
+            deadline = time.time() + 5
+            while (time.time() < deadline
+                   and server.outgoing.pending_for(paired["device_id"])):
+                time.sleep(0.1)
             self.assertEqual(server.outgoing.pending_for(paired["device_id"]), [])
             # Expiry: aged queue entry disappears and cannot be downloaded.
             row2 = server.outgoing.queue(str(src), paired["device_id"], "Test Phone")
