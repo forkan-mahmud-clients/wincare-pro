@@ -17,7 +17,7 @@ if [ -z "$SDK" ] || [ ! -d "$SDK/build-tools" ]; then
     if [ -d "$cand/build-tools" ]; then SDK="$cand"; break; fi
   done
 fi
-[ -d "$SDK/build-tools" ] || { echo "Android SDK not found (SDK='$SDK')"; exit 1; }
+[ -d "$SDK/build-tools" ] || { echo "::error::Android SDK not found (SDK='$SDK')"; exit 1; }
 echo "Android SDK: $SDK"
 # Prefer a bundled JDK next to a local SDK; on CI keep setup-java's JAVA_HOME.
 if [ -x "$SDK/jdk/bin/java" ]; then export JAVA_HOME="$SDK/jdk"; fi
@@ -25,10 +25,10 @@ if [ -n "${JAVA_HOME:-}" ]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
 BT="$SDK/build-tools/34.0.0"
 [ -x "$BT/aapt2" ] || BT="$(ls -d "$SDK"/build-tools/*/ 2>/dev/null | sort -V | tail -1 || true)"
 BT="${BT%/}"
-[ -x "$BT/aapt2" ] || { echo "aapt2 not found under $SDK/build-tools"; exit 1; }
+[ -x "$BT/aapt2" ] || { echo "::error::aapt2 not found under $SDK/build-tools"; exit 1; }
 AJAR="$SDK/platforms/android-34/android.jar"
 [ -f "$AJAR" ] || AJAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1 || true)"
-[ -f "$AJAR" ] || { echo "android.jar not found under $SDK/platforms"; exit 1; }
+[ -f "$AJAR" ] || { echo "::error::android.jar not found under $SDK/platforms"; exit 1; }
 echo "Build tools: $BT"
 echo "Platform jar: $AJAR"
 APP="$HERE/app/src/main"
@@ -47,10 +47,10 @@ if [ -z "$KOTLINC" ]; then
   if [ -x /tmp/kotlinc-dl/bin/kotlinc ]; then KOTLINC=/tmp/kotlinc-dl/bin/kotlinc; fi
   if [ -z "$KOTLINC" ] && [ -x /tmp/kotlinc/bin/kotlinc ]; then KOTLINC=/tmp/kotlinc/bin/kotlinc; fi
 fi
-[ -n "$KOTLINC" ] || { echo "kotlinc not found (set KOTLINC)"; exit 1; }
+[ -n "$KOTLINC" ] || { echo "::error::kotlinc not found (set KOTLINC)"; exit 1; }
 KOTLIN_HOME="$(dirname "$(dirname "$KOTLINC")")"
 STDLIB="$KOTLIN_HOME/lib/kotlin-stdlib.jar"
-[ -f "$STDLIB" ] || { echo "kotlin-stdlib.jar not found next to kotlinc"; exit 1; }
+[ -f "$STDLIB" ] || { echo "::error::kotlin-stdlib.jar not found next to kotlinc"; exit 1; }
 
 rm -rf "$OUT"; mkdir -p "$OUT/flat" "$OUT/gen" "$OUT/classes" "$OUT/dex"
 # About photo is stored in the public repo as base64 text
