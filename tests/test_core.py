@@ -42,7 +42,13 @@ class ScanTests(unittest.TestCase):
             (outside / "big.bin").write_bytes(b"z" * 1000)
             inside = root / "inside"
             inside.mkdir()
-            os.symlink(outside, inside / "link")
+            try:
+                os.symlink(outside, inside / "link",
+                           target_is_directory=True)
+            except OSError:
+                # Windows without Developer Mode/admin cannot create
+                # symlinks; the scan code path is covered on POSIX CI.
+                self.skipTest("symlink creation not permitted here")
             result = scan_target(ScanTarget("t", "Test", str(inside), "safe"))
             self.assertEqual(result.file_count, 0)
             self.assertEqual(result.total_bytes, 0)
