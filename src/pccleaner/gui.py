@@ -178,7 +178,7 @@ QFrame.card {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
   stop:0 #0e3776, stop:1 #082653);
   border: 1px solid {BORDER}; border-radius: 16px; }}
 QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-  stop:0 #2b8cff, stop:1 #0b5fe0); color: white; border: none;
+  stop:0 #1479ff, stop:1 #084fc4); color: white; border: none;
   border-radius: 12px; padding: 12px 20px; font-size: 15px;
   font-weight: 700; }}
 QPushButton:hover {{ background: #3d9bff; }}
@@ -189,6 +189,12 @@ QPushButton.green:hover {{ background: #2bee7d; }}
 QPushButton.ghost {{ background: #143a7d; color: {TEXT};
   border: 1px solid {BORDER}; }}
 QPushButton.ghost:hover {{ background: #1b4b9e; }}
+QPushButton.tablebtn {{ background: #0b5fe0; color: #ffffff;
+  border: 1px solid #7db8ff; border-radius: 9px; padding: 4px 10px;
+  font-size: 14px; font-weight: 800; }}
+QPushButton.tablebtn:hover {{ background: #1479ff; color: #ffffff; }}
+QPushButton.tablebtn:disabled {{ background: #33507e; color: #c3d7ff;
+  border-color: #4a6ea8; }}
 QPushButton.nav {{ background: transparent; color: #e6efff;
   text-align: left; padding: 12px 16px; border-radius: 12px;
   font-size: 16px; font-weight: 600; }}
@@ -254,6 +260,56 @@ def label(text: str, cls: str = "") -> QLabel:
         lab.setProperty("class", cls)
     lab.setWordWrap(True)
     return lab
+
+
+def last_used_label(days) -> str:
+    """Human last-used estimate: Today / Yesterday / N days ago."""
+    if days is None:
+        return "Unknown"
+    if days <= 0:
+        return "Today"
+    if days == 1:
+        return "Yesterday"
+    return f"{days} days ago"
+
+
+def table_button(text: str, width: int = 140) -> QPushButton:
+    """Button sized for a table cell: solid dark background, white bold
+    text, small padding so the label is never clipped by the row height
+    (the global button padding made cell buttons render as blank bars)."""
+    btn = QPushButton(text)
+    btn.setProperty("class", "tablebtn")
+    btn.setFixedSize(width, 34)
+    return btn
+
+
+def centered(widget: QWidget) -> QWidget:
+    """Wrap a cell widget so it keeps its fixed size, centered."""
+    box = QWidget()
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(4, 2, 4, 2)
+    lay.addStretch(1)
+    lay.addWidget(widget)
+    lay.addStretch(1)
+    return box
+
+
+def tick_button(checked: bool = True) -> QPushButton:
+    """Visible ✓ toggle for table cells (checkbox indicators rendered
+    as blank blue bars on the user's PC)."""
+    btn = table_button("✓" if checked else "", 46)
+    btn.setCheckable(True)
+    btn.setChecked(checked)
+    def _style(on):
+        btn.setText("✓" if on else "")
+        btn.setStyleSheet(
+            "background:#09a844;color:white;border:1px solid #2bee7d;"
+            "font-size:17px;font-weight:800;" if on else
+            "background:#33507e;color:#c3d7ff;border:1px solid #4a6ea8;"
+            "font-size:17px;font-weight:800;")
+    _style(checked)
+    btn.toggled.connect(_style)
+    return btn
 
 
 class Worker(QThread):
@@ -351,6 +407,8 @@ class MainWindow(QMainWindow):
             scroll.setWidget(build())
             self.stack.addWidget(scroll)
         for table in self.findChildren(QTableWidget):
+            table.setTextElideMode(Qt.ElideNone)
+            table.setWordWrap(True)
             table.setAlternatingRowColors(True)
             table.verticalHeader().setVisible(False)
             table.verticalHeader().setDefaultSectionSize(38)
@@ -688,10 +746,10 @@ class MainWindow(QMainWindow):
             self._scan_pairs = results
             self.scan_results = [r.to_dict() for _t, r in results]
             self.junk_bytes = sum(r.total_bytes for _t, r in results)
+            self.clean_table.clearContents()
             self.clean_table.setRowCount(len(results))
             for i, (target, result) in enumerate(results):
-                check = QCheckBox()
-                check.setChecked(
+                check = tick_button(
                     result.total_bytes > 0
                     and recommendation(target, result)[0])
                 if result.needs_admin and result.total_bytes == 0:
@@ -705,7 +763,7 @@ class MainWindow(QMainWindow):
                             "(no permission). Restart as Administrator "
                             "to scan/clean it fully.")
                 check.setToolTip(tip)
-                self.clean_table.setCellWidget(i, 0, check)
+                self.clean_table.setCellWidget(i, 0, centered(check))
                 for col, text in (
                     (1, target.label),
                     (2, str(result.file_count)),
@@ -784,7 +842,8 @@ class MainWindow(QMainWindow):
         chosen = []
         for i, (target, result) in enumerate(pairs):
             widget = self.clean_table.cellWidget(i, 0)
-            if isinstance(widget, QCheckBox) and widget.isChecked() and result.total_bytes > 0:
+            btn = widget.findChild(QPushButton) if widget else None
+            if btn is not None and btn.isChecked() and result.total_bytes > 0:
                 chosen.append(target)
         if not chosen:
             QMessageBox.information(self, "WinCare Pro", "Tick at least one category.")
@@ -853,17 +912,23 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(dialog)
         entries = quarantine_entries()
         table = QTableWidget(len(entries), 4)
-        table.setHorizontalHeaderLabels(["Original file", "Size", "Category", ""])
-        table.horizontalHeader().setStretchLastSection(True)
+        table.setHorizontalHeaderLabels(
+            ["Original file", "Size", "Category", "Action"])
+        qheader = table.horizontalHeader()
+        qheader.setStretchLastSection(False)
+        qheader.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col, width in ((1, 95), (2, 150), (3, 140)):
+            qheader.setSectionResizeMode(col, QHeaderView.Fixed)
+            table.setColumnWidth(col, width)
         for i, entry in enumerate(entries):
             table.setItem(i, 0, QTableWidgetItem(entry["original"]))
             table.setItem(i, 1, QTableWidgetItem(fmt_bytes(entry.get("size", 0))))
             table.setItem(i, 2, QTableWidgetItem(entry.get("target_label", "")))
-            btn = QPushButton("Restore")
+            btn = table_button("↩ Restore", 120)
             btn.clicked.connect(lambda _=False, eid=entry["id"]: (
                 restore_entry(eid), dialog.accept(),
                 QMessageBox.information(self, "WinCare Pro", "File restored.")))
-            table.setCellWidget(i, 3, btn)
+            table.setCellWidget(i, 3, centered(btn))
         lay.addWidget(table if entries else label("Quarantine is empty."))
         purge = QPushButton("Purge expired entries now")
         purge.setProperty("class", "ghost")
@@ -895,6 +960,7 @@ class MainWindow(QMainWindow):
             c = card()
             c.layout().addWidget(label(title, "muted"))
             value = label("—", "big")
+            value.setStyleSheet("font-size:30px; font-weight:800;")
             c.layout().addWidget(value)
             self.ram_cards[key] = value
             cards.addWidget(c)
@@ -909,14 +975,14 @@ class MainWindow(QMainWindow):
         refresh = QPushButton("↻ Refresh list")
         refresh.clicked.connect(self.refresh_ram)
         row.addWidget(refresh)
-        self.ram_close_btn = QPushButton("Close selected app")
+        self.ram_close_btn = QPushButton("Close selected")
         self.ram_close_btn.clicked.connect(self.close_selected_process)
         row.addWidget(self.ram_close_btn)
-        self.ram_safe_btn = QPushButton("🟢 Close all unnecessary apps")
+        self.ram_safe_btn = QPushButton("🟢 Close unnecessary")
         self.ram_safe_btn.setProperty("class", "green")
         self.ram_safe_btn.clicked.connect(self._close_unnecessary)
         row.addWidget(self.ram_safe_btn)
-        trim = QPushButton("Refresh memory (advanced)")
+        trim = QPushButton("Refresh memory")
         trim.setProperty("class", "ghost")
         trim.clicked.connect(self.trim_memory)
         row.addWidget(trim)
@@ -931,6 +997,7 @@ class MainWindow(QMainWindow):
             self.process_table.setColumnWidth(col, width)
         header.setSectionResizeMode(2, QHeaderView.Stretch)
         self.process_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.process_table.setWordWrap(True)
         lay.addWidget(self.process_table)
         self._processes = []
         return page
@@ -957,8 +1024,7 @@ class MainWindow(QMainWindow):
         self.ram_cards["keep"].setText(str(counts[RECOMMENDED]))
         self.ram_safe_btn.setEnabled(True)
         self.ram_safe_btn.setText(
-            f"🟢 Close all unnecessary apps ({len(safe)})"
-            if safe else "🟢 Close all unnecessary apps (0)")
+            f"🟢 Close unnecessary ({len(safe)})")
         mode = self.ram_filter.currentText()
         level_of = {"🟢 Unnecessary": SAFE, "🟡 Keep if using": RECOMMENDED,
                     "🔴 Essential": ESSENTIAL,
@@ -979,10 +1045,16 @@ class MainWindow(QMainWindow):
             if row["protected"]:
                 name_item.setToolTip("Protected — WinCare will not close it")
             self.process_table.setItem(i, 0, name_item)
-            badge = QLabel(PROCESS_BADGES[row["recommendation"]])
+            short_badge = {ESSENTIAL: "🔴 Essential",
+                           RECOMMENDED: "🟡 Keep if using",
+                           SAFE: "🟢 Unnecessary",
+                           UNKNOWN: "⏸ Leave it"}[row["recommendation"]]
+            badge = QLabel(short_badge)
+            badge.setToolTip(PROCESS_BADGES[row["recommendation"]])
             badge.setStyleSheet(
                 f"background:{badge_colors[row['recommendation']]};color:white;"
                 "border-radius:8px;padding:4px 8px;font-weight:700;")
+            badge.setWordWrap(True)
             self.process_table.setCellWidget(i, 1, badge)
             why_item = QTableWidgetItem(row["reason"])
             why_item.setToolTip(row["reason"])
@@ -990,6 +1062,7 @@ class MainWindow(QMainWindow):
             self.process_table.setItem(i, 3, QTableWidgetItem(str(row["count"])))
             self.process_table.setItem(
                 i, 4, QTableWidgetItem(fmt_bytes(row["mb"] * 2**20)))
+            self.process_table.setRowHeight(i, 44)
 
     def close_selected_process(self):
         row = self.process_table.currentRow()
@@ -1086,9 +1159,20 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.app_summary)
         self.app_table = QTableWidget(0, 6)
         self.app_table.setHorizontalHeaderLabels(
-            ["App Name", "Publisher", "Size", "Last Used (est.)",
+            ["App Name", "Publisher", "Size", "Last Used",
              "Recommendation", "Action"])
-        self.app_table.horizontalHeader().setStretchLastSection(True)
+        self.app_table.setWordWrap(True)
+        aheader = self.app_table.horizontalHeader()
+        aheader.setStretchLastSection(False)
+        aheader.setTextElideMode(Qt.ElideNone)
+        aheader.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col, width in ((1, 190), (2, 95), (3, 110), (4, 165),
+                           (5, 150)):
+            aheader.setSectionResizeMode(col, QHeaderView.Fixed)
+            self.app_table.setColumnWidth(col, width)
+        for col, tip in ((3, "Estimated from file access time"),
+                         (4, "The app decides: safe to uninstall, or keep")):
+            self.app_table.horizontalHeaderItem(col).setToolTip(tip)
         lay.addWidget(self.app_table)
         lay.addWidget(label("Last used is an estimate from file access time and can be "
                             "wrong. Uninstall always runs the app's own uninstaller.", "muted"))
@@ -1123,27 +1207,48 @@ class MainWindow(QMainWindow):
             f"{len(self._apps)} installed apps • {fmt_bytes(total_mb * 2**20)} total • "
             f"✅ {len(unused_apps(self._apps, 90))} recommended to "
             "uninstall (unused 90+ days, estimated)")
+        self.app_table.clearContents()
         self.app_table.setRowCount(len(apps))
         for i, app in enumerate(apps):
-            self.app_table.setItem(i, 0, QTableWidgetItem(app.name))
-            self.app_table.setItem(i, 1, QTableWidgetItem(app.publisher))
+            name_item = QTableWidgetItem(app.name)
+            name_item.setToolTip(app.name)
+            name_font = name_item.font()
+            name_font.setBold(True)
+            name_item.setFont(name_font)
+            self.app_table.setItem(i, 0, name_item)
+            pub_item = QTableWidgetItem(app.publisher)
+            pub_item.setToolTip(app.publisher)
+            self.app_table.setItem(i, 1, pub_item)
             self.app_table.setItem(i, 2, QTableWidgetItem(
                 fmt_bytes(app.size_mb * 2**20) if app.size_mb else "—"))
-            self.app_table.setItem(i, 3, QTableWidgetItem(
-                f"{app.days_unused_estimate} days ago" if app.days_unused_estimate is not None
-                else "Unknown"))
+            last_item = QTableWidgetItem(
+                last_used_label(app.days_unused_estimate))
+            last_item.setToolTip(
+                "Estimate from file access time — can be wrong")
+            self.app_table.setItem(i, 3, last_item)
             unused = (app.days_unused_estimate is not None
                       and app.days_unused_estimate >= 90)
             rec = QTableWidgetItem(
-                "✅ Safe to uninstall — unused 90+ days (est.)" if unused
-                else "⏸ Keep — used recently or unknown")
+                "✅ Safe to uninstall" if unused else "⏸ Keep")
+            rec.setToolTip(
+                "Unused 90+ days (estimated) — safe to uninstall"
+                if unused else
+                "Used recently or unknown — keep it")
             from PySide6.QtGui import QBrush
             rec.setForeground(QBrush(QColor("#2bee7d" if unused else "#ffd166")))
+            rec_font = rec.font()
+            rec_font.setBold(True)
+            rec.setFont(rec_font)
             self.app_table.setItem(i, 4, rec)
-            btn = QPushButton("Uninstall")
+            btn = table_button("🗑 Uninstall", 145)
             btn.setEnabled(bool(app.uninstall_command))
+            btn.setToolTip(
+                f"Uninstall {app.name} with its own uninstaller"
+                if app.uninstall_command else
+                "No uninstaller registered for this app")
             btn.clicked.connect(lambda _=False, a=app: self._uninstall(a))
-            self.app_table.setCellWidget(i, 5, btn)
+            self.app_table.setCellWidget(i, 5, centered(btn))
+            self.app_table.setRowHeight(i, 42)
 
     def _uninstall(self, app):
         if QMessageBox.question(self, "Uninstall",
@@ -1200,10 +1305,11 @@ class MainWindow(QMainWindow):
         self.startup_table.setHorizontalHeaderLabels(
             ["On", "Name", "Recommendation", "Why", "Type", "RAM now"])
         header = self.startup_table.horizontalHeader()
-        for col, width in ((0, 46), (1, 210), (2, 205), (4, 80), (5, 95)):
+        for col, width in ((0, 88), (1, 235), (2, 210), (4, 80), (5, 95)):
             header.setSectionResizeMode(col, QHeaderView.Fixed)
             self.startup_table.setColumnWidth(col, width)
         header.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.startup_table.setWordWrap(True)
         lay.addWidget(self.startup_table)
         self._startups = []
         self._startup_ram = {}
@@ -1250,24 +1356,38 @@ class MainWindow(QMainWindow):
                                   not i.enabled, i.name.lower()))
         badge_colors = {ESSENTIAL: "#7f1d1d", RECOMMENDED: "#713f12",
                         SAFE: "#14532d", UNKNOWN: "#334155"}
+        self.startup_table.clearContents()
         self.startup_table.setRowCount(len(shown))
         for r, item in enumerate(shown):
-            check = QCheckBox()
-            check.setChecked(item.enabled)
-            check.setEnabled(not item.protected)
-            check.setToolTip("Protected — cannot be turned OFF"
-                             if item.protected else "Turn this startup program ON/OFF")
-            check.toggled.connect(
-                lambda on, it=item: self._toggle_startup(it, on))
-            self.startup_table.setCellWidget(r, 0, check)
+            toggle = table_button(
+                "🔒 ON" if item.protected else ("ON" if item.enabled else "OFF"),
+                68)
+            toggle.setStyleSheet(
+                "background:#09a844;color:white;border:1px solid #2bee7d;"
+                if item.enabled else
+                "background:#33507e;color:#c3d7ff;border:1px solid #4a6ea8;")
+            toggle.setEnabled(not item.protected)
+            toggle.setToolTip("Protected — cannot be turned OFF"
+                              if item.protected else
+                              "Click to turn this startup program "
+                              + ("OFF" if item.enabled else "ON"))
+            toggle.clicked.connect(
+                lambda _=False, it=item: self._toggle_startup(it, not it.enabled))
+            self.startup_table.setCellWidget(r, 0, centered(toggle))
             name_item = QTableWidgetItem(
                 item.name + ("  🔒" if item.protected else ""))
             name_item.setToolTip(item.exe or item.command)
             self.startup_table.setItem(r, 1, name_item)
-            badge = QLabel(BADGES[item.recommendation])
+            short_badge = {ESSENTIAL: "🔴 Essential",
+                           RECOMMENDED: "🟡 Recommended",
+                           SAFE: "🟢 Safe to OFF",
+                           UNKNOWN: "⏸ Leave it"}[item.recommendation]
+            badge = QLabel(short_badge)
+            badge.setToolTip(BADGES[item.recommendation])
             badge.setStyleSheet(
                 f"background:{badge_colors[item.recommendation]};color:white;"
                 "border-radius:8px;padding:4px 8px;font-weight:700;")
+            badge.setWordWrap(True)
             self.startup_table.setCellWidget(r, 2, badge)
             why_item = QTableWidgetItem(item.reason)
             why_item.setToolTip(item.reason)
@@ -1277,6 +1397,7 @@ class MainWindow(QMainWindow):
             mb = self._startup_ram.get(exe_name)
             self.startup_table.setItem(
                 r, 5, QTableWidgetItem(fmt_bytes(mb * 2**20) if mb else "—"))
+            self.startup_table.setRowHeight(r, 44)
 
     def _toggle_startup(self, item, on: bool):
         if item.protected:
@@ -1323,7 +1444,12 @@ class MainWindow(QMainWindow):
         lay.addWidget(label("Drive Overview", "h2"))
         self.drive_table = QTableWidget(0, 4)
         self.drive_table.setHorizontalHeaderLabels(["Drive", "Total", "Used", "Free"])
-        self.drive_table.horizontalHeader().setStretchLastSection(True)
+        dheader = self.drive_table.horizontalHeader()
+        dheader.setStretchLastSection(False)
+        dheader.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col, width in ((1, 150), (2, 150), (3, 200)):
+            dheader.setSectionResizeMode(col, QHeaderView.Fixed)
+            self.drive_table.setColumnWidth(col, width)
         lay.addWidget(self.drive_table)
         lay.addWidget(label("Duplicate Finder", "h2"))
         lay.addWidget(label("Finds identical files by content hash. One copy is always "
@@ -1348,8 +1474,13 @@ class MainWindow(QMainWindow):
         self.dup_summary = label("")
         lay.addWidget(self.dup_summary)
         self.dup_table = QTableWidget(0, 3)
-        self.dup_table.setHorizontalHeaderLabels(["Quarantine copy", "File", "Size"])
-        self.dup_table.horizontalHeader().setStretchLastSection(True)
+        self.dup_table.setHorizontalHeaderLabels(["Quarantine", "File", "Size"])
+        dupheader = self.dup_table.horizontalHeader()
+        dupheader.setStretchLastSection(False)
+        dupheader.setSectionResizeMode(1, QHeaderView.Stretch)
+        for col, width in ((0, 130), (2, 110)):
+            dupheader.setSectionResizeMode(col, QHeaderView.Fixed)
+            self.dup_table.setColumnWidth(col, width)
         lay.addWidget(self.dup_table)
         clean_dup = QPushButton("🧹 Quarantine Selected Copies")
         clean_dup.clicked.connect(self.clean_dups)
@@ -1359,6 +1490,7 @@ class MainWindow(QMainWindow):
 
     def refresh_drive(self):
         rows = drives()
+        self.drive_table.clearContents()
         self.drive_table.setRowCount(len(rows))
         for i, d in enumerate(rows):
             self.drive_table.setItem(i, 0, QTableWidgetItem(d["root"]))
@@ -1382,13 +1514,16 @@ class MainWindow(QMainWindow):
             for group in groups:
                 for path in group.removable:
                     self._dup_rows.append((path, group.size))
+            self.dup_table.clearContents()
             self.dup_table.setRowCount(len(self._dup_rows))
             for i, (path, size) in enumerate(self._dup_rows):
-                check = QCheckBox()
-                check.setChecked(True)
-                self.dup_table.setCellWidget(i, 0, check)
-                self.dup_table.setItem(i, 1, QTableWidgetItem(path))
+                check = tick_button(True)
+                self.dup_table.setCellWidget(i, 0, centered(check))
+                path_item = QTableWidgetItem(path)
+                path_item.setToolTip(path)
+                self.dup_table.setItem(i, 1, path_item)
                 self.dup_table.setItem(i, 2, QTableWidgetItem(fmt_bytes(size)))
+                self.dup_table.setRowHeight(i, 44)
             reclaim = sum(g.reclaimable_bytes for g in groups)
             self.dup_summary.setText(
                 f"✅ Recommended: quarantine {len(self._dup_rows)} extra "
@@ -1406,7 +1541,8 @@ class MainWindow(QMainWindow):
         items = []
         for i, (path, size) in enumerate(self._dup_rows):
             widget = self.dup_table.cellWidget(i, 0)
-            if isinstance(widget, QCheckBox) and widget.isChecked():
+            btn = widget.findChild(QPushButton) if widget else None
+            if btn is not None and btn.isChecked():
                 items.append(CleanItem(path, size, "duplicates", "Duplicate copies"))
         if not items:
             QMessageBox.information(self, "WinCare Pro", "Select at least one copy.")
@@ -1520,8 +1656,14 @@ class MainWindow(QMainWindow):
         lay.addWidget(status_card)
         lay.addWidget(label("Paired Devices", "h2"))
         self.device_table = QTableWidget(0, 3)
-        self.device_table.setHorizontalHeaderLabels(["Device", "Paired", ""])
-        self.device_table.horizontalHeader().setStretchLastSection(True)
+        self.device_table.setHorizontalHeaderLabels(
+            ["Device", "Paired", "Action"])
+        devheader = self.device_table.horizontalHeader()
+        devheader.setStretchLastSection(False)
+        devheader.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col, width in ((1, 180), (2, 165)):
+            devheader.setSectionResizeMode(col, QHeaderView.Fixed)
+            self.device_table.setColumnWidth(col, width)
         lay.addWidget(self.device_table)
         lay.addWidget(label("Safety: the server only runs while turned on here, accepts "
                             "paired devices only, and every device can be revoked. "
@@ -1679,6 +1821,7 @@ class MainWindow(QMainWindow):
                 i = self.send_device_combo.findText(current)
                 if i >= 0:
                     self.send_device_combo.setCurrentIndex(i)
+        self.device_table.clearContents()
         self.device_table.setRowCount(len(devices))
         import datetime
 
@@ -1686,10 +1829,11 @@ class MainWindow(QMainWindow):
             self.device_table.setItem(i, 0, QTableWidgetItem(device["name"] or "Android phone"))
             paired = datetime.datetime.fromtimestamp(device["paired_at"]).strftime("%Y-%m-%d %H:%M")
             self.device_table.setItem(i, 1, QTableWidgetItem(paired))
-            btn = QPushButton("Revoke")
+            btn = table_button("⛔ Revoke", 145)
             btn.clicked.connect(lambda _=False, did=device["device_id"]: (
                 self.server.pairing.revoke(did), self.refresh_mobile()))
-            self.device_table.setCellWidget(i, 2, btn)
+            self.device_table.setCellWidget(i, 2, centered(btn))
+            self.device_table.setRowHeight(i, 42)
 
     # ------------------------------------------------------------ settings
     def _page_settings(self) -> QWidget:

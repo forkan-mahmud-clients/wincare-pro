@@ -79,9 +79,9 @@ python3 -m unittest discover -s tests -v
 ## Build
 - Windows: GitHub Actions `windows-latest` runs tests, builds the app with
   PyInstaller (PySide6 GUI), smoke-tests it, and compiles the Inno Setup
-  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.1.1.exe`.
+  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.1.2.exe`.
 - Android: `android/build.sh` (aapt2 → kotlinc → d8 → zipalign →
-  apksigner) → `WinCare Pro Mobile 0.1.1.apk`, release-signed with the
+  apksigner) → `WinCare Pro Mobile 0.1.2.apk`, release-signed with the
   keystore kept outside this public repo. CI compile-checks Android only.
 
 Design: `DESIGN_SPEC.md` + `design/`. Product plan: `PRODUCT_BLUEPRINT.md`.
