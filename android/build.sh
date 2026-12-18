@@ -36,8 +36,11 @@ OUT="$HERE/build"
 VERSION_NAME="0.1.0"
 VERSION_CODE=2
 
-KOTLINC="${KOTLINC:-$(command -v kotlinc || true)}"
+KOTLINC="${KOTLINC:-}"
+# Prefer the standalone compiler (known layout) over a distro kotlinc whose
+# kotlin-stdlib.jar lives elsewhere.
 if [ -z "$KOTLINC" ] && [ -x /tmp/kotlinc/bin/kotlinc ]; then KOTLINC=/tmp/kotlinc/bin/kotlinc; fi
+if [ -z "$KOTLINC" ]; then KOTLINC="$(command -v kotlinc || true)"; fi
 if [ -z "$KOTLINC" ]; then
   # CI runners have no kotlinc: fetch the standalone compiler once.
   echo "kotlinc not found; downloading Kotlin compiler to /tmp ..."
@@ -50,7 +53,15 @@ fi
 [ -n "$KOTLINC" ] || { echo "::error::kotlinc not found (set KOTLINC)"; exit 1; }
 KOTLIN_HOME="$(dirname "$(dirname "$KOTLINC")")"
 STDLIB="$KOTLIN_HOME/lib/kotlin-stdlib.jar"
-[ -f "$STDLIB" ] || { echo "::error::kotlin-stdlib.jar not found next to kotlinc"; exit 1; }
+if [ ! -f "$STDLIB" ]; then
+  for cand in "$KOTLIN_HOME/share/kotlin/kotlin-stdlib.jar" \
+              /usr/share/kotlin/kotlin-stdlib.jar \
+              /tmp/kotlinc/lib/kotlin-stdlib.jar; do
+    if [ -f "$cand" ]; then STDLIB="$cand"; break; fi
+  done
+fi
+[ -f "$STDLIB" ] || { echo "::error::kotlin-stdlib.jar not found (kotlinc=$KOTLINC)"; exit 1; }
+echo "kotlinc: $KOTLINC"
 
 rm -rf "$OUT"; mkdir -p "$OUT/flat" "$OUT/gen" "$OUT/classes" "$OUT/dex"
 # About photo is stored in the public repo as base64 text
