@@ -101,6 +101,14 @@ downloads and uses all features free.
   reported screen_busy instead of frozen-live 304s), and the
   watchdog restarts a capture with no successful frame for 15 s
   while the phone watches — resume is automatic.
+  Integrity-true input block (0.2.5): touch is refused only when
+  the foreground app's Windows integrity level is really above
+  WinCare's (equal levels — Explorer, or an installer vs the
+  Administrator-mode server — are allowed); unknown levels never
+  block pre-emptively, self/foreground process + integrity level
+  are in /api/health and the connection log, and the phone shows
+  the Administrator notice only for a real foreground_elevated
+  block (busy-PC input failures say PC busy instead).
   No password, no public tunnel, no link file.
 - **Send Files (phone ⇄ PC)** — two-way file transfer when the phone is
   paired: pick any files in the Android app (Send Files icon) and they land
@@ -138,9 +146,9 @@ python3 -m unittest discover -s tests -v
 ## Build
 - Windows: GitHub Actions `windows-latest` runs tests, builds the app with
   PyInstaller (PySide6 GUI), smoke-tests it, and compiles the Inno Setup
-  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.2.4.exe`.
+  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.2.5.exe`.
 - Android: `android/build.sh` (aapt2 → kotlinc → d8 → zipalign →
-  apksigner) → `WinCare Pro Mobile 0.2.4.apk`, release-signed with the
+  apksigner) → `WinCare Pro Mobile 0.2.5.apk`, release-signed with the
   keystore kept outside this public repo. CI compile-checks Android only.
 
 Design: `DESIGN_SPEC.md` + `design/`. Product plan: `PRODUCT_BLUEPRINT.md`.

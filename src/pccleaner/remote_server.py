@@ -90,44 +90,195 @@ class InputBlocked(Exception):
         self.foreground = foreground or {}
 
 
-def _process_elevated(pid: int) -> bool | None:
-    """True/False: does process `pid` run with an elevated token?
-    None when it cannot be determined (non-Windows / access denied —
-    access denied on a same-session process usually means it IS
-    elevated relative to us, handled by the caller)."""
-    if not IS_WINDOWS or not pid:
+# Windows mandatory integrity RIDs (last sub-authority of the
+# TokenIntegrityLevel SID). UIPI blocks input only when the target
+# window's integrity is HIGHER than the sender's — equal levels
+# (Explorer Medium vs a Medium server, or an installer High vs a
+# High Administrator-mode server) must be allowed. The old check
+# compared only TokenElevation booleans and, worse, the phone
+# showed the Administrator toast for ANY input_blocked reason
+# (SendInput/SetCursorPos failure, timeout, queue full), so an
+# ordinary busy-PC failure in front of Explorer looked like an
+# elevation block (0.2.4 real test, 2026-12-19).
+INTEGRITY_RIDS = {
+    0x0000: "untrusted", 0x1000: "low", 0x2000: "medium",
+    0x2100: "medium_plus", 0x3000: "high", 0x4000: "system",
+    0x5000: "protected",
+}
+INTEGRITY_MEDIUM = 0x2000
+INTEGRITY_HIGH = 0x3000
+
+
+def integrity_level_name(rid) -> str:
+    if rid is None:
+        return "unknown"
+    if rid in INTEGRITY_RIDS:
+        return INTEGRITY_RIDS[rid]
+    name = "untrusted"
+    for known_rid, known_name in sorted(INTEGRITY_RIDS.items()):
+        if rid >= known_rid:
+            name = known_name
+    return name
+
+
+def parse_integrity_rid(sid_bytes: bytes):
+    """Integrity RID from a raw SID, or None if malformed.
+
+    SID layout: revision(1), sub-authority count(1), identifier
+    authority(6, big-endian), then count x DWORD sub-authorities
+    (little-endian). The integrity RID is the LAST sub-authority
+    (S-1-16-<rid>)."""
+    try:
+        if not sid_bytes or len(sid_bytes) < 8:
+            return None
+        count = sid_bytes[1]
+        if count < 1 or len(sid_bytes) < 8 + 4 * count:
+            return None
+        last = 8 + 4 * (count - 1)
+        return int.from_bytes(sid_bytes[last:last + 4], "little")
+    except Exception:
         return None
+
+
+def uipi_blocked(self_rid, foreground_rid,
+                 self_elevated=None, foreground_elevated=None) -> bool:
+    """True ONLY when Windows UIPI will really drop our input.
+
+    Integrity RIDs are authoritative: block iff foreground >
+    self; equal or lower is allowed. When a RID cannot be read
+    (access denied / API failure) fall back to the elevation
+    booleans only if BOTH are known. Unknown never blocks
+    pre-emptively — the injection is attempted and its real
+    result reported, instead of a false Administrator toast."""
+    if self_rid is not None and foreground_rid is not None:
+        return int(foreground_rid) > int(self_rid)
+    if self_elevated is not None and foreground_elevated is not None:
+        return bool(foreground_elevated) and not bool(self_elevated)
+    return False
+
+
+def _token_info_from_handle(token) -> dict:
+    """{elevated, elevation_type, integrity_rid, integrity_level,
+    error} from an open Windows token handle (ctypes prototypes
+    set so 64-bit HANDLEs are never truncated to C int)."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.windll.advapi32
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    info = {"elevated": None, "elevation_type": None,
+            "integrity_rid": None, "integrity_level": "unknown",
+            "error": ""}
+
+    def query(info_class, size):
+        buf = ctypes.create_string_buffer(size)
+        returned = wintypes.DWORD(0)
+        ok = advapi32.GetTokenInformation(
+            token, info_class, buf, size, ctypes.byref(returned))
+        if not ok:
+            err = ctypes.get_last_error()
+            raise OSError(err, f"GetTokenInformation({info_class})")
+        return buf.raw[:returned.value or size]
+
+    # TokenElevation = 20, TokenElevationType = 18,
+    # TokenIntegrityLevel = 25.
+    try:
+        raw = query(20, 4)
+        info["elevated"] = bool(int.from_bytes(raw[:4], "little"))
+    except Exception as exc:
+        info["error"] = f"elevation:{exc}"
+    try:
+        raw = query(18, 4)
+        info["elevation_type"] = int.from_bytes(raw[:4], "little")
+    except Exception:
+        pass
+    try:
+        # TOKEN_MANDATORY_LABEL = { SID_AND_ATTRIBUTES { PSID, DWORD } }
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, 25, None, 0,
+                                     ctypes.byref(needed))
+        size = max(int(needed.value), 64)
+        buf = ctypes.create_string_buffer(size)
+        returned = wintypes.DWORD(0)
+        if not advapi32.GetTokenInformation(
+                token, 25, buf, size, ctypes.byref(returned)):
+            raise OSError(ctypes.get_last_error(),
+                          "GetTokenInformation(25)")
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+        if sid_ptr:
+            sid = ctypes.string_at(sid_ptr, 68)
+            info["integrity_rid"] = parse_integrity_rid(sid)
+            info["integrity_level"] = integrity_level_name(
+                info["integrity_rid"])
+    except Exception as exc:
+        info["error"] = (info["error"] + f" integrity:{exc}").strip()
+    if info["elevated"] is None and info["integrity_rid"] is not None:
+        info["elevated"] = info["integrity_rid"] >= INTEGRITY_HIGH
+    return info
+
+
+def _process_token_info(pid: int) -> dict:
+    """Token elevation + integrity for `pid` (own pid uses the
+    current-process pseudo-handle, the most reliable route).
+    Unknown fields stay None with `error` set — never guessed."""
+    info = {"elevated": None, "elevation_type": None,
+            "integrity_rid": None, "integrity_level": "unknown",
+            "error": ""}
+    if not IS_WINDOWS or not pid:
+        info["error"] = "not_windows" if not IS_WINDOWS else "no_pid"
+        return info
     try:
         import ctypes
         from ctypes import wintypes
 
         kernel32 = ctypes.windll.kernel32
         advapi32 = ctypes.windll.advapi32
-        PROCESS_QUERY_LIMITED = 0x1000
-        TOKEN_QUERY = 0x0008
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED, False, pid)
+        kernel32.OpenProcess.argtypes = [
+            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        advapi32.OpenProcessToken.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE)]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        own = int(pid) == os.getpid()
+        if own:
+            handle = kernel32.GetCurrentProcess()  # pseudo, no close
+        else:
+            # PROCESS_QUERY_LIMITED_INFORMATION: enough for the
+            # token, works across integrity levels for same user.
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
         if not handle:
-            return None
+            info["error"] = f"OpenProcess:{ctypes.get_last_error()}"
+            return info
         try:
             token = wintypes.HANDLE()
-            if not advapi32.OpenProcessToken(handle, TOKEN_QUERY,
-                                             ctypes.byref(token)):
-                return None
+            if not advapi32.OpenProcessToken(
+                    handle, 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+                info["error"] = (
+                    f"OpenProcessToken:{ctypes.get_last_error()}")
+                return info
             try:
-                elevation = wintypes.DWORD(0)
-                returned = wintypes.DWORD(0)
-                # TokenElevation = 20
-                if not advapi32.GetTokenInformation(
-                        token, 20, ctypes.byref(elevation),
-                        ctypes.sizeof(elevation), ctypes.byref(returned)):
-                    return None
-                return bool(elevation.value)
+                return _token_info_from_handle(token)
             finally:
                 kernel32.CloseHandle(token)
         finally:
-            kernel32.CloseHandle(handle)
-    except Exception:
-        return None
+            if not own:
+                kernel32.CloseHandle(handle)
+    except Exception as exc:
+        info["error"] = f"token:{exc}"
+        return info
+
+
+def _process_elevated(pid: int) -> bool | None:
+    """Back-compat wrapper: elevated bool or None if unknown."""
+    return _process_token_info(pid).get("elevated")
 
 
 class InputInjector:
@@ -151,6 +302,8 @@ class InputInjector:
     def __init__(self) -> None:
         self.available = IS_WINDOWS
         self._self_elevated: bool | None = None
+        self._self_token: dict | None = None
+        self._last_integrity_sig = ""
         if IS_WINDOWS:
             import ctypes
             from ctypes import wintypes
@@ -182,17 +335,50 @@ class InputInjector:
             self._POINT = wintypes.POINT
 
     # -- diagnostics ---------------------------------------------------
+    def self_token_info(self) -> dict:
+        """Own token elevation + integrity RID (cached only on a
+        successful read — a transient API failure must not pin
+        self_elevated=False for the life of the server, one of
+        the 0.2.4 false-positive routes)."""
+        if self._self_token is not None:
+            return dict(self._self_token)
+        info = _process_token_info(os.getpid())
+        if info.get("integrity_rid") is not None or \
+                info.get("elevated") is not None:
+            self._self_token = dict(info)
+            self._self_elevated = info.get("elevated")
+        return info
+
     def self_elevated(self) -> bool | None:
-        if self._self_elevated is None and IS_WINDOWS:
-            self._self_elevated = _process_elevated(os.getpid())
-        return self._self_elevated
+        if self._self_elevated is not None:
+            return self._self_elevated
+        return self.self_token_info().get("elevated")
 
     def foreground_info(self) -> dict:
-        """Foreground window + elevation vs us (UIPI diagnosis)."""
+        """Foreground window vs our integrity (UIPI diagnosis).
+
+        Blocked ONLY when foreground integrity RID > ours (equal
+        allowed: Explorer Medium, installer High vs High server).
+        Both levels + process names ride along for health/log so
+        the next report is evidence, not guesswork."""
+        self_tok = self.self_token_info()
         info = {"available": self.available, "title": "", "process": "",
                 "pid": 0, "elevated": None,
-                "self_elevated": self.self_elevated(),
+                "integrity_rid": None, "integrity_level": "unknown",
+                "token_error": "",
+                "self_process": "", "self_pid": os.getpid(),
+                "self_elevated": self_tok.get("elevated"),
+                "self_integrity_rid": self_tok.get("integrity_rid"),
+                "self_integrity_level":
+                    self_tok.get("integrity_level", "unknown"),
+                "self_token_error": self_tok.get("error", ""),
                 "blocked": False, "reason": ""}
+        try:
+            info["self_process"] = (
+                psutil.Process(os.getpid()).name()
+                if psutil is not None else "")
+        except Exception:
+            pass
         if not IS_WINDOWS:
             return info
         try:
@@ -200,6 +386,11 @@ class InputInjector:
             from ctypes import wintypes
 
             user32 = self._user32
+            user32.GetForegroundWindow.argtypes = []
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
             hwnd = user32.GetForegroundWindow()
             if not hwnd:
                 return info
@@ -216,16 +407,42 @@ class InputInjector:
                     info["process"] = psutil.Process(pid.value).name()
                 except Exception:
                     pass
-            elevated = _process_elevated(int(pid.value))
-            info["elevated"] = elevated
-            if elevated and not info["self_elevated"]:
+            tok = _process_token_info(int(pid.value))
+            info["elevated"] = tok.get("elevated")
+            info["integrity_rid"] = tok.get("integrity_rid")
+            info["integrity_level"] = tok.get(
+                "integrity_level", "unknown")
+            info["token_error"] = tok.get("error", "")
+            if uipi_blocked(info["self_integrity_rid"],
+                            info["integrity_rid"],
+                            info["self_elevated"], info["elevated"]):
                 # UIPI: Windows will silently drop our SendInput
                 # into this window. Say so instead of pretending.
                 info["blocked"] = True
                 info["reason"] = "foreground_elevated"
+            self._log_integrity(info)
         except Exception:
             pass
         return info
+
+    def _log_integrity(self, info: dict) -> None:
+        """Connlog the integrity decision when it changes (not
+        per tap): self/foreground process + level + blocked."""
+        sig = "|".join(str(info.get(k)) for k in (
+            "process", "integrity_level", "self_integrity_level",
+            "blocked"))
+        if sig == self._last_integrity_sig:
+            return
+        self._last_integrity_sig = sig
+        log_event(
+            "input_integrity",
+            f"self={info.get('self_process') or '?'}"
+            f"({info.get('self_integrity_level')}"
+            f"/{info.get('self_integrity_rid')}) "
+            f"fg={info.get('process') or info.get('title') or '?'}"
+            f"({info.get('integrity_level')}"
+            f"/{info.get('integrity_rid')}) "
+            f"blocked={bool(info.get('blocked'))}")
 
     def _check_blocked(self) -> dict:
         info = self.foreground_info()
@@ -233,8 +450,11 @@ class InputInjector:
             name = info.get("process") or info.get("title") or "app"
             raise InputBlocked(
                 "foreground_elevated",
-                f"{name} is running as administrator; Windows blocks "
-                "touch/keyboard into it from a normal app",
+                f"{name} integrity {info.get('integrity_level')} "
+                f"({info.get('integrity_rid')}) is above WinCare "
+                f"{info.get('self_integrity_level')} "
+                f"({info.get('self_integrity_rid')}); Windows UIPI "
+                "blocks touch/keyboard into it",
                 foreground=info)
         return info
 
@@ -279,9 +499,12 @@ class InputInjector:
             result["reason"] = "foreground_elevated"
             name = (result["foreground"].get("process")
                     or result["foreground"].get("title") or "app")
+            fg = result["foreground"]
             result["detail"] = (
-                f"{name} is running as administrator; Windows blocks "
-                "touch into it. Close it or run it normally.")
+                f"{name} integrity {fg.get('integrity_level')} is "
+                f"above WinCare {fg.get('self_integrity_level')}; "
+                "Windows blocks touch into it. Enable Administrator "
+                "mode on the PC.")
             return result
         if before is None:
             result["reason"] = "cursor_unavailable"
@@ -312,11 +535,15 @@ class InputInjector:
         sent = self._user32.SendInput(1, self._ctypes.byref(inp),
                                       self._ctypes.sizeof(self._INPUT))
         if not sent:
+            info = self.foreground_info()
             raise InputBlocked(
-                "send_input_failed",
-                "Windows dropped the input (SendInput returned 0) — "
-                "elevated foreground app or secure desktop",
-                foreground=self.foreground_info())
+                "foreground_elevated" if info.get("blocked")
+                else "send_input_failed",
+                "Windows dropped the input (SendInput returned 0); "
+                f"fg={info.get('process') or '?'} "
+                f"({info.get('integrity_level')}) "
+                f"self=({info.get('self_integrity_level')})",
+                foreground=info)
 
     def _key(self, vk=0, scan=0, flags=0) -> None:
         inp = self._INPUT(type=1)
@@ -456,7 +683,18 @@ class InputWorker:
                 reason = getattr(exc, "reason", type(exc).__name__)
                 self.last_error = f"{reason}: {exc}"
                 self.last_error_at = time.time()
-                log_event("input_error", self.last_error[:300])
+                fg = getattr(exc, "foreground", {}) or {}
+                extra = ""
+                if fg:
+                    extra = (
+                        f" self={fg.get('self_process') or '?'}"
+                        f"({fg.get('self_integrity_level')}"
+                        f"/{fg.get('self_integrity_rid')})"
+                        f" fg={fg.get('process') or '?'}"
+                        f"({fg.get('integrity_level')}"
+                        f"/{fg.get('integrity_rid')})")
+                log_event("input_error",
+                          (self.last_error + extra)[:300])
             finally:
                 self.commands += 1
                 done.set()
@@ -1611,11 +1849,17 @@ class RemoteServer:
                         # Phone "Test touch": move PC cursor + back,
                         # report moved/blocked with the real reason.
                         result = run_input(inj.self_test, timeout=5)
+                        _fg = result.get("foreground", {}) or {}
                         log_event(
                             "input_test",
                             f"ok={result.get('ok')} "
                             f"reason={result.get('reason') or '-'} "
-                            f"fg={result.get('foreground', {}).get('process') or '-'}")
+                            f"self={_fg.get('self_process') or '-'}"
+                            f"({_fg.get('self_integrity_level')}"
+                            f"/{_fg.get('self_integrity_rid')}) "
+                            f"fg={_fg.get('process') or '-'}"
+                            f"({_fg.get('integrity_level')}"
+                            f"/{_fg.get('integrity_rid')})")
                         return self._send(200, result)
                     elif url.path == "/api/click":
                         x, y = data.get("x"), data.get("y")

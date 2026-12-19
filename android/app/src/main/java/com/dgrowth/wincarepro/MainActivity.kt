@@ -428,7 +428,7 @@ class MainActivity : Activity() {
         }
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.4 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.5 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -721,8 +721,7 @@ class MainActivity : Activity() {
                 val msg = when {
                     code == 200 && o.optBoolean("ok") ->
                         "✅ Touch কাজ করছে — PC-র cursor নড়েছে"
-                    o.optString("reason") == "foreground_elevated" ||
-                        o.optBoolean("blocked") -> {
+                    o.optString("reason") == "foreground_elevated" -> {
                         val fg = o.optJSONObject("foreground")
                         val app = fg?.optString("process")?.ifEmpty { null }
                             ?: fg?.optString("title")?.ifEmpty { null }
@@ -804,13 +803,23 @@ class MainActivity : Activity() {
                 when {
                     code == 401 -> onUnauthorized(code, resp)
                     code == 503 && resp.contains("input_blocked") -> {
-                        // Windows blocked the tap (elevated foreground
-                        // app). Say it clearly in Bengali, throttled.
+                        // Administrator wording ONLY when the PC
+                        // really reports foreground_elevated (0.2.5:
+                        // any input_blocked used to show it, so a
+                        // busy-PC SendInput failure in front of
+                        // Explorer looked like an elevation block).
                         val nowMs = System.currentTimeMillis()
-                        val msg = "🔐 সামনের app Administrator হিসেবে " +
-                            "চলছে। PC-তে WinCare-এর Administrator " +
-                            "mode ON করুন (একবার prompt) — তাহলে " +
-                            "এখানেও touch কাজ করবে।"
+                        val reason = try {
+                            JSONObject(resp).optString("reason")
+                        } catch (e: Exception) { "" }
+                        val msg = if (reason == "foreground_elevated")
+                            "🔐 সামনের app Administrator হিসেবে " +
+                                "চলছে। PC-তে WinCare-এর Administrator " +
+                                "mode ON করুন (একবার prompt) — তাহলে " +
+                                "এখানেও touch কাজ করবে।"
+                        else
+                            "⏳ PC busy — touch পৌঁছায়নি, আবার চাপুন " +
+                                "($reason)"
                         ui.post { if (inControl) statusView?.text = msg }
                         if (nowMs - lastInputBlockedToastAt > 10_000) {
                             lastInputBlockedToastAt = nowMs
@@ -966,7 +975,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.4 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.5 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -2247,7 +2256,7 @@ class MainActivity : Activity() {
                 }
                 // Oldest-first plain text for copying/sending.
                 logText = (listOf(
-                    "WinCare Pro 0.2.4 connection log — $host:$port" +
+                    "WinCare Pro 0.2.5 connection log — $host:$port" +
                         if (pcHostname.isNotEmpty()) " ($pcHostname)" else "") +
                     lines.reversed()).joinToString("\n")
                 ui.post {
@@ -2737,7 +2746,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.2.4", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.2.5", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2839,7 +2848,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.2.4 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.2.5 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }
