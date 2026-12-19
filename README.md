@@ -51,6 +51,15 @@ downloads and uses all features free.
   The PC page shows IP, Port and the full IP:port address separately with
   copy buttons; the phone accepts the full address pasted whole, with or
   without http:// and trailing slash.
+  Installing an app on the PC no longer freezes the phone picture:
+  while the Windows permission (UAC) prompt is open the phone says
+  "approve on the PC, resumes automatically" (no app can capture or
+  click that secure screen — approve on the PC and the picture
+  returns by itself); while an install/antivirus scan saturates the
+  PC the stream slows to ~2 fps with a "PC busy/installing" notice
+  instead of disconnecting; and if an update closes WinCare, it
+  relaunches with Mobile Control back on and the phone reconnects
+  to the same pairing.
   No password, no public tunnel, no link file.
 - **Send Files (phone ⇄ PC)** — two-way file transfer when the phone is
   paired: pick any files in the Android app (Send Files icon) and they land
@@ -88,7 +97,7 @@ python3 -m unittest discover -s tests -v
 ## Build
 - Windows: GitHub Actions `windows-latest` runs tests, builds the app with
   PyInstaller (PySide6 GUI), smoke-tests it, and compiles the Inno Setup
-  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.1.6.exe`.
+  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.1.7.exe`.
 - Android: `android/build.sh` (aapt2 → kotlinc → d8 → zipalign →
   apksigner) → `WinCare Pro Mobile 0.1.6.apk`, release-signed with the
   keystore kept outside this public repo. CI compile-checks Android only.

@@ -51,5 +51,63 @@ fun main() {
         "stall shows reconnecting")
     expect(StreamLogic.ageLabel(10_000, 0, 0), "🔄 Connecting…", "not connected yet")
 
+    // 0.1.7 install resilience: reason -> notice mapping.
+    expect(StreamLogic.noticeForReason("secure_desktop"),
+        StreamLogic.Notice.SECURE_DESKTOP, "UAC reason")
+    expect(StreamLogic.noticeForReason("pc_busy"),
+        StreamLogic.Notice.PC_BUSY, "busy reason")
+    expect(StreamLogic.noticeForReason("capture_failed"),
+        StreamLogic.Notice.PC_BUSY, "capture failed = patient busy")
+    expect(StreamLogic.noticeForReason("starting"),
+        StreamLogic.Notice.PC_BUSY, "starting = patient busy")
+    expect(StreamLogic.noticeForReason("ok"),
+        StreamLogic.Notice.NONE, "ok = no notice")
+    expect(StreamLogic.noticeForReason(null),
+        StreamLogic.Notice.NONE, "old PC build, no reason")
+    expect(StreamLogic.noticeForReason("whatever"),
+        StreamLogic.Notice.NONE, "unknown reason safe")
+
+    // Reason extraction from the 503 screen_busy body.
+    expect(StreamLogic.reasonFromBody(
+        """{"error":"screen_busy","reason":"secure_desktop","retry_ms":500}""")
+        ?: "", "secure_desktop", "parse secure reason")
+    expect(StreamLogic.reasonFromBody("""{"error":"screen_busy"}""") ?: "",
+        "", "no reason in body")
+    expect(StreamLogic.reasonFromBody(null) ?: "", "", "null body safe")
+    expect(StreamLogic.reasonFromBody("") ?: "", "", "empty body safe")
+
+    // Messages: clear Bengali + English, decide for the user.
+    check(StreamLogic.noticeMessage(StreamLogic.Notice.SECURE_DESKTOP)
+        .contains("approve")) { "secure message tells user to approve" }
+    passed++
+    check(StreamLogic.noticeMessage(StreamLogic.Notice.PC_BUSY)
+        .contains("অপেক্ষা করুন")) { "busy message in Bengali" }
+    passed++
+    expect(StreamLogic.noticeMessage(StreamLogic.Notice.NONE), "",
+        "no notice, no message")
+
+    // Watchdog: force-reconnect ONLY when health is also dead.
+    // Stalled stream + fresh health (installing / UAC open) = wait.
+    expect(StreamLogic.shouldForceReconnect(20_000, 10_000, 19_000),
+        false, "stalled but PC alive: patient")
+    expect(StreamLogic.shouldForceReconnect(20_000, 10_000, 14_999),
+        true, "stalled and health stale >5s: force")
+    expect(StreamLogic.shouldForceReconnect(20_000, 10_000, 15_000),
+        false, "health exactly 5s old: still patient")
+    expect(StreamLogic.shouldForceReconnect(20_000, 10_000, 0),
+        true, "health never answered: force (PC gone)")
+    expect(StreamLogic.shouldForceReconnect(11_000, 10_000, 0),
+        false, "not stalled yet: never force")
+
+    // Pill: busy/permission notice wins over generic reconnecting.
+    expect(StreamLogic.ageLabel(20_000, 10_000, 10_000,
+        StreamLogic.Notice.SECURE_DESKTOP), "🔐 PC-তে approve করুন",
+        "secure pill beats reconnecting")
+    expect(StreamLogic.ageLabel(20_000, 10_000, 10_000,
+        StreamLogic.Notice.PC_BUSY), "⏳ PC busy…",
+        "busy pill beats reconnecting")
+    expect(StreamLogic.ageLabel(20_000, 10_000, 10_000),
+        "🔄 Reconnecting…", "no notice keeps old label")
+
     println("StreamLogicTest: $passed passed")
 }

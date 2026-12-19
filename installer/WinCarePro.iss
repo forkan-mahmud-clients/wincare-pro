@@ -4,7 +4,7 @@
 ; by install, upgrade or uninstall.
 
 #define AppName "WinCare Pro"
-#define AppVersion "0.1.6"
+#define AppVersion "0.1.7"
 #define AppPublisher "Forkan Mahmud"
 #define AppExe "WinCare Pro.exe"
 
@@ -28,7 +28,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 UsePreviousAppDir=yes
 UsePreviousTasks=yes
 CloseApplications=yes
-RestartApplications=no
+; Restart WinCare after an update closes it, so Mobile Control
+; (remote_was_on) comes back and the phone reconnects by itself.
+RestartApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

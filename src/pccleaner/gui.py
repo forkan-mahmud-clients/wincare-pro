@@ -1805,6 +1805,12 @@ class MainWindow(QMainWindow):
     def toggle_server(self):
         if self.server.running:
             self.server.stop()
+            # Remember the user's choice: if an installer/update
+            # closes WinCare while Mobile Control is on, the next
+            # launch turns it back on by itself and the phone
+            # reconnects to the same pairing — no code, no tapping.
+            self.settings["remote_was_on"] = False
+            save_settings(self.settings)
             log_activity("Mobile Control server stopped")
         else:
             try:
@@ -1813,6 +1819,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "WinCare Pro",
                                     f"Could not start server on port {self.server.port}: {exc}")
                 return
+            self.settings["remote_was_on"] = True
+            save_settings(self.settings)
             log_activity(f"Mobile Control server started on {lan_ip()}:{self.server.port}")
         self.refresh_mobile()
         self.refresh_dashboard()
@@ -2020,7 +2028,10 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("WinCare Pro")
     app.setStyleSheet(STYLE)
     window = MainWindow()
-    if window.settings.get("remote_autostart"):
+    # Autostart when the user asked for it OR Mobile Control was on
+    # when WinCare last closed (e.g. an update installer closed it):
+    # the phone then reconnects by itself to the same pairing.
+    if window.settings.get("remote_autostart") or window.settings.get("remote_was_on"):
         try:
             window.server.start()
             window.refresh_mobile()

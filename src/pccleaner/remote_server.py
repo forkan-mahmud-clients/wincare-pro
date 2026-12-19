@@ -13,8 +13,13 @@ Endpoints (Android app contract):
   POST /api/pair {code, device_name} -> {token, device_id}
   Bearer auth for everything else:
   GET  /screen.jpg?w=&q=&since=<seq>&lag=<ms>  (304 when unchanged;
-       X-Frame-Seq / X-Frame-Ts / X-Frame-Age-Ms headers; served from
-       the capture thread's latest frame, never captured on request)
+       X-Frame-Seq / X-Frame-Ts / X-Frame-Age-Ms / X-Capture-State
+       headers; served from the capture thread's latest frame, never
+       captured on request; 503 {error: screen_busy, reason} when the
+       screen temporarily cannot be captured — UAC secure desktop,
+       PC busy installing — so the phone waits patiently instead of
+       showing a frozen "Reconnecting…")
+  GET  /api/health   (independent of capture: PC alive? capture state?)
   GET  /api/status   GET /api/apps
   GET  /api/launchers
   POST /api/click /api/move /api/moveto /api/mouse /api/scroll
@@ -38,6 +43,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+from . import __version__
 from . import file_transfer as ft
 from .pairing import PairingManager
 from .storage import log_activity
@@ -184,27 +190,105 @@ class InputInjector:
             time.sleep(0.005)
 
 
+# ------------------------------------------------- capture failure states
+# 0.1.7: installing an app on Windows used to leave the phone stuck on
+# "Reconnecting to PC…" over the last frame. Three different things
+# happen during an install and the phone must tell them apart:
+#   secure_desktop — the UAC permission prompt (or lock screen) is on
+#     Windows' secure desktop ("Winlogon"). No normal program can
+#     capture or click it — by Windows design, for everyone's safety.
+#     The user approves on the PC; capture resumes by itself.
+#   pc_busy — capture works but is slow (CPU/RAM saturated on a
+#     3.9 GB PC, antivirus scanning the new installer). Frames keep
+#     coming, just slower; the broker drops to ~2 fps instead of
+#     fighting the installer for CPU.
+#   capture_failed — grab/encode errored for another reason.
+# The broker reports these as reason codes; /api/health exposes them
+# independently of capture so the phone knows "PC alive, screen busy"
+# vs "PC gone" and waits patiently instead of force-reconnecting.
+CAPTURE_OK = "ok"
+CAPTURE_SECURE = "secure_desktop"
+CAPTURE_BUSY = "pc_busy"
+CAPTURE_FAILED = "capture_failed"
+CAPTURE_STARTING = "starting"
+
+
+class CaptureUnavailable(Exception):
+    """Screen cannot be captured right now; `reason` is a code above."""
+
+    def __init__(self, reason: str = CAPTURE_FAILED):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def input_desktop_name() -> str | None:
+    """Name of the Windows input desktop: "Default" normally,
+    "Winlogon" while the UAC prompt / lock screen (secure desktop)
+    is showing. None when it cannot be determined (non-Windows)."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        # OpenInputDesktop(dwFlags, fInherit, dwDesiredAccess);
+        # DESKTOP_READOBJECTS is enough to read the name.
+        handle = user32.OpenInputDesktop(0, False, 0x0001)
+        if not handle:
+            return None
+        try:
+            needed = wintypes.DWORD(0)
+            # GetUserObjectInformationW(hObj, UOI_NAME=2, ...)
+            user32.GetUserObjectInformationW(handle, 2, None, 0,
+                                             ctypes.byref(needed))
+            if not needed.value:
+                return None
+            buf = ctypes.create_unicode_buffer(needed.value // 2 + 1)
+            if not user32.GetUserObjectInformationW(
+                    handle, 2, buf, needed.value, ctypes.byref(needed)):
+                return None
+            return buf.value or None
+        finally:
+            user32.CloseDesktop(handle)
+    except Exception:
+        return None
+
+
 def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
                    force_encode: bool = True):
     """Grab + resize + (maybe) JPEG-encode one frame.
 
-    Returns (jpeg_or_None, width, height, thumb_bytes) or None when the
-    screen cannot be grabbed. jpeg is None when the screen is visually
-    unchanged since prev_thumb and force_encode is False — the caller
-    then keeps serving the previous frame (304 to up-to-date clients)
-    instead of burning CPU re-encoding an identical picture on a
-    low-RAM PC. Change detection uses a 160x90 grayscale thumbnail;
-    a forced encode at least once a second (broker policy) still
-    catches sub-threshold changes such as a lone cursor move.
+    Returns (jpeg_or_None, width, height, thumb_bytes). Raises
+    CaptureUnavailable with a reason code when the screen cannot be
+    grabbed (secure desktop during a UAC prompt, grab failure).
+    jpeg is None when the screen is visually unchanged since
+    prev_thumb and force_encode is False — the caller then keeps
+    serving the previous frame (304 to up-to-date clients) instead
+    of burning CPU re-encoding an identical picture on a low-RAM PC.
+    Change detection uses a 160x90 grayscale thumbnail; a forced
+    encode at least once a second (broker policy) still catches
+    sub-threshold changes such as a lone cursor move.
     """
+    desktop = input_desktop_name()
+    if desktop is not None and desktop.lower() != "default":
+        # UAC prompt / lock screen on the secure desktop: capture is
+        # impossible by Windows design until the user approves on
+        # the PC. Report it honestly instead of serving a stale
+        # frame that looks frozen.
+        raise CaptureUnavailable(CAPTURE_SECURE)
     try:
         from PIL import Image, ImageGrab
     except Exception:
-        return None
+        raise CaptureUnavailable(CAPTURE_FAILED)
     try:
         img = ImageGrab.grab()
     except Exception:
-        return None
+        # A grab failure while the desktop name is unreadable is
+        # most often the secure desktop switching in.
+        raise CaptureUnavailable(
+            CAPTURE_SECURE if desktop is None and IS_WINDOWS
+            else CAPTURE_FAILED)
     if img.mode != "RGB":
         img = img.convert("RGB")
     if width and img.width > width:
@@ -215,6 +299,15 @@ def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
         img = img.resize((width, max(1, int(img.height * width / img.width))),
                          Image.BILINEAR, reducing_gap=2.0)
     thumb = img.resize((160, 90), Image.BILINEAR).convert("L").tobytes()
+    if (IS_WINDOWS and desktop is None and prev_thumb is not None
+            and max(thumb) <= 8 and max(prev_thumb) > 8):
+        # Sudden all-black frame and the input desktop cannot be
+        # read: the secure desktop (UAC) taking over presents
+        # exactly like this to a normal-desktop capture. Keep the
+        # last real frame on the phone and say why. (A genuinely
+        # black screen from the start — prev also black — passes
+        # through normally.)
+        raise CaptureUnavailable(CAPTURE_SECURE)
     if prev_thumb is not None and not force_encode and len(prev_thumb) == len(thumb):
         differing = sum(1 for a, b in zip(thumb, prev_thumb) if abs(a - b) > 12)
         if differing <= len(thumb) * 0.0005:   # <=0.05% of pixels moved
@@ -225,7 +318,10 @@ def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
 
 
 def grab_jpeg(width: int = 720, quality: int = 55) -> bytes | None:
-    result = _capture_frame(width, quality)
+    try:
+        result = _capture_frame(width, quality)
+    except CaptureUnavailable:
+        return None
     return result[0] if result else None
 
 
@@ -235,8 +331,15 @@ def grab_jpeg(width: int = 720, quality: int = 55) -> bytes | None:
 # keep up, smooth instead of frozen when they cannot.
 STREAM_PROFILES = ((1280, 60), (1152, 55), (960, 50), (800, 45), (640, 40))
 STREAM_TARGET_PERIOD = 0.10        # capture at most ~10 fps
+STREAM_BUSY_PERIOD = 0.50          # ~2 fps while PC busy installing
 STREAM_DEMAND_TTL = 6.0            # stop capturing when nobody watches
 STREAM_FORCE_ENCODE_AFTER = 1.0    # re-encode at least 1x/s (cursor)
+STREAM_SECURE_RETRY = 0.25         # poll for UAC approval ending
+STREAM_ERROR_RETRY = 0.75          # capture-failure retry pace
+# A frame older than this while capture is failing is "stale": the
+# phone is told screen_busy (with the reason) instead of a 304 that
+# would make a stuck picture look like a live unchanged screen.
+STREAM_STALE_AFTER = 1.0
 
 
 class FrameBroker:
@@ -250,6 +353,14 @@ class FrameBroker:
     the newest is kept — no queue to fall behind), and request
     threads just hand out the cached bytes instantly. Other
     endpoints (status/apps/file polls) can never block the screen.
+
+    0.1.7 install resilience: capture failures carry reason codes
+    (secure_desktop / pc_busy / capture_failed), the capture thread
+    runs below normal priority and slows to ~2 fps while the PC is
+    saturated (installing, antivirus scanning) instead of fighting
+    the installer, and health() reports state without touching
+    capture so the phone can tell "PC alive, screen busy" from
+    "PC gone".
     """
 
     def __init__(self, capture_fn=None) -> None:
@@ -275,6 +386,15 @@ class FrameBroker:
         self._last_req_width = 0
         self._encoded_frames = 0
         self._skipped_unchanged = 0
+        # 0.1.7 capture-state tracking (health endpoint reads these)
+        self._state = CAPTURE_STARTING
+        self._state_since_mono = time.monotonic()
+        self._consecutive_failures = 0
+        self._last_success_mono = 0.0
+        self._capture_ms_ema = 0.0
+        self._target_period = STREAM_TARGET_PERIOD
+        self._load_checked_mono = 0.0
+        self._pc_busy = False
 
     # -- lifecycle ---------------------------------------------------
     def start(self) -> None:
@@ -310,8 +430,15 @@ class FrameBroker:
                 self._max_width = max(320, min(1920, int(max_width)))
             self._adapt(lag_ms)
             while True:
-                if self._jpeg is not None and self._seq != since:
+                stale = (self._state not in (CAPTURE_OK, CAPTURE_BUSY)
+                         and self._ts_mono
+                         and time.monotonic() - self._ts_mono
+                         > STREAM_STALE_AFTER)
+                if self._jpeg is not None and self._seq != since and not stale:
                     break
+                # Stale frame while capture recovers (UAC just
+                # approved): wait out the brief window for the fresh
+                # frame instead of answering 503 one last time.
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or self._stop.is_set():
                     break
@@ -320,15 +447,23 @@ class FrameBroker:
             if self._jpeg is None:
                 return None
             now_mono = time.monotonic()
+            age_ms = max(0, int((now_mono - self._ts_mono) * 1000))
             return {
                 "seq": self._seq,
                 "jpeg": self._jpeg,
                 "width": self._width,
                 "height": self._height,
                 "ts_ms": int(self._ts_wall * 1000),
-                "age_ms": max(0, int((now_mono - self._ts_mono) * 1000)),
+                "age_ms": age_ms,
                 "changed": self._seq != since,
                 "profile": STREAM_PROFILES[self._profile_idx],
+                "state": self._state,
+                # Stale = capture is failing and this frame is old:
+                # the HTTP layer answers 503 screen_busy + reason so
+                # the phone shows "PC busy / permission screen"
+                # instead of a frozen picture labelled live.
+                "stale": (self._state not in (CAPTURE_OK, CAPTURE_BUSY)
+                          and age_ms > STREAM_STALE_AFTER * 1000),
             }
 
     def _adapt(self, lag_ms: float | None) -> None:
@@ -362,14 +497,68 @@ class FrameBroker:
                     "profile": STREAM_PROFILES[self._profile_idx],
                     "encoded": self._encoded_frames,
                     "skipped_unchanged": self._skipped_unchanged,
-                    "capture_errors": self._capture_errors}
+                    "capture_errors": self._capture_errors,
+                    "state": self._state,
+                    "consecutive_failures": self._consecutive_failures,
+                    "capture_ms": round(self._capture_ms_ema),
+                    "target_fps": round(1.0 / self._target_period, 1)}
+
+    def health(self) -> dict:
+        """Capture state for /api/health. Reads broker fields only —
+        never grabs, encodes or waits on the capture thread, so it
+        answers fast even while an install saturates the PC."""
+        now = time.monotonic()
+        with self._cond:
+            return {
+                "state": self._state,
+                "seq": self._seq,
+                "frame_age_ms": (max(0, int((now - self._ts_mono) * 1000))
+                                 if self._ts_mono else None),
+                "state_for_ms": int((now - self._state_since_mono) * 1000),
+                "consecutive_failures": self._consecutive_failures,
+                "capture_ms": round(self._capture_ms_ema),
+                "target_fps": round(1.0 / self._target_period, 1),
+                "pc_busy": self._pc_busy or self._state == CAPTURE_BUSY,
+            }
+
+    def _set_state_locked(self, state: str) -> None:
+        if state != self._state:
+            self._state = state
+            self._state_since_mono = time.monotonic()
 
     # -- capture thread ------------------------------------------------
     def _effective_profile(self):
         width, quality = STREAM_PROFILES[self._profile_idx]
         return min(width, self._max_width), quality
 
+    def _check_pc_load_locked(self) -> None:
+        """Cheap saturation check (≤1 per 2 s, non-blocking psutil):
+        an installer + antivirus scan on a 3.9 GB PC pins CPU/RAM;
+        capture then slows to ~2 fps instead of competing."""
+        now = time.monotonic()
+        if now - self._load_checked_mono < 2.0:
+            return
+        self._load_checked_mono = now
+        busy = False
+        if psutil is not None:
+            try:
+                busy = (psutil.cpu_percent(interval=None) >= 92
+                        or psutil.virtual_memory().percent >= 93)
+            except Exception:
+                busy = False
+        self._pc_busy = busy
+
     def _run(self) -> None:
+        if IS_WINDOWS:
+            # Below-normal priority: during an install the installer
+            # and antivirus get the CPU first; capture yields.
+            try:
+                import ctypes
+
+                kernel32 = ctypes.windll.kernel32
+                kernel32.SetThreadPriority(kernel32.GetCurrentThread(), -1)
+            except Exception:
+                pass
         while not self._stop.is_set():
             with self._cond:
                 idle = time.monotonic() - self._last_demand_mono > STREAM_DEMAND_TTL
@@ -384,21 +573,51 @@ class FrameBroker:
                 self._stop.wait(0.2)
                 continue
             started = time.monotonic()
+            failure = None
             try:
                 with self._cond:
                     self._last_req_width = width
                 result = self._capture(width, quality, prev_thumb, force)
+                if result is None:      # legacy fake/None = failure
+                    failure = CAPTURE_FAILED
+            except CaptureUnavailable as exc:
+                result, failure = None, exc.reason
             except Exception:
-                result = None
+                result, failure = None, CAPTURE_FAILED
             now = time.monotonic()
+            elapsed = now - started
             with self._cond:
                 self._last_checked_mono = now
-                if result is None:
+                if failure is not None:
                     self._capture_errors += 1
+                    self._consecutive_failures += 1
+                    self._set_state_locked(failure)
                     self._cond.notify_all()
+                    # UAC: poll briskly so the picture resumes the
+                    # moment the user approves on the PC. Other
+                    # failures: back off, never spin against a
+                    # saturated PC.
+                    wait = (STREAM_SECURE_RETRY if failure == CAPTURE_SECURE
+                            else STREAM_ERROR_RETRY)
                 else:
                     jpeg, w, h, thumb = result
                     self._thumb = thumb
+                    self._consecutive_failures = 0
+                    self._last_success_mono = now
+                    capture_ms = elapsed * 1000
+                    self._capture_ms_ema = (
+                        capture_ms if not self._capture_ms_ema
+                        else 0.7 * self._capture_ms_ema + 0.3 * capture_ms)
+                    self._check_pc_load_locked()
+                    slow = self._capture_ms_ema > 350 or self._pc_busy
+                    self._set_state_locked(CAPTURE_BUSY if slow else CAPTURE_OK)
+                    # Adaptive pace: ~10 fps normally, down to ~2 fps
+                    # while capture itself is slow / PC saturated —
+                    # frames keep flowing, server never blocks.
+                    self._target_period = (
+                        STREAM_BUSY_PERIOD if slow else
+                        max(STREAM_TARGET_PERIOD,
+                            min(STREAM_BUSY_PERIOD, elapsed * 1.2)))
                     if jpeg is None:
                         self._skipped_unchanged += 1
                     else:
@@ -410,11 +629,10 @@ class FrameBroker:
                         self._last_encode_mono = now
                         self._encoded_frames += 1
                     self._cond.notify_all()
-            # Pace to ~10 fps max; if capture itself was slow, go
-            # straight to the next (newest) frame — never catch up
-            # through a backlog, which is what made it feel frozen.
-            elapsed = time.monotonic() - started
-            self._stop.wait(max(0.01, STREAM_TARGET_PERIOD - elapsed))
+                    wait = max(0.01, self._target_period - elapsed)
+            # Never catch up through a backlog (latest frame only);
+            # a slow capture simply means the next frame is newer.
+            self._stop.wait(wait)
 
 
 def _first_existing(*paths):
@@ -484,6 +702,7 @@ class RemoteServer:
         self.broker = FrameBroker(capture_fn=capture_fn)
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._started_mono = 0.0
         self._cache: dict = {}
         self._cache_lock = threading.Lock()
 
@@ -598,19 +817,47 @@ class RemoteServer:
                     # this request never grabs/resizes/encodes, so it
                     # cannot freeze behind a slow capture.
                     frame = outer.broker.request(since=since, max_width=w,
-                                                 lag_ms=lag)
-                    if frame is None:
-                        return self._send(503, {"error": "screen unavailable"})
+                                                 lag_ms=lag, wait_s=0.6)
+                    if frame is None or frame["stale"]:
+                        # PC is alive (this response proves it) but
+                        # the screen cannot be captured right now:
+                        # UAC secure desktop, install saturation,
+                        # grab failure. Tell the phone the reason
+                        # so it waits patiently with a clear message
+                        # instead of "Reconnecting…" over a frozen
+                        # picture. Pairing is untouched.
+                        health = outer.broker.health()
+                        return self._send(503, {
+                            "error": "screen_busy",
+                            "reason": health["state"],
+                            "retry_ms": 500,
+                            "seq": health["seq"],
+                        }, headers={"X-Capture-State": health["state"],
+                                    "X-Frame-Seq": health["seq"]})
                     headers = {
                         "X-Frame-Seq": frame["seq"],
                         "X-Frame-Ts": frame["ts_ms"],
                         "X-Frame-Age-Ms": frame["age_ms"],
                         "X-Frame-Width": frame["width"],
                         "X-Frame-Height": frame["height"],
+                        "X-Capture-State": frame["state"],
                     }
                     if not frame["changed"]:
                         return self._send(304, b"", "image/jpeg", headers)
                     return self._send(200, frame["jpeg"], "image/jpeg", headers)
+                if url.path == "/api/health":
+                    # Independent of capture: no grab, no encode, no
+                    # psutil walk — answers even while an install
+                    # saturates the PC, so the phone can tell
+                    # "PC alive, screen busy" from "PC gone".
+                    return self._send(200, {
+                        "ok": True,
+                        "server": "wincare",
+                        "version": __version__,
+                        "uptime_s": int(time.monotonic()
+                                        - outer._started_mono),
+                        "capture": outer.broker.health(),
+                    })
                 if url.path == "/api/status":
                     info = outer._cached("status", 2.0, system_info)
                     uptime = int(time.time() - psutil.boot_time()) if psutil else 0
@@ -796,7 +1043,20 @@ class RemoteServer:
                                         "size": size, "folder": str(folder)})
 
         self.broker.start()
-        self._httpd = _HttpServer(("0.0.0.0", self.port), Handler)
+        # After an update the old WinCare process may still be
+        # releasing the port for a few seconds; retry the bind
+        # instead of failing Mobile Control until manual restart.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                self._httpd = _HttpServer(("0.0.0.0", self.port), Handler)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    self.broker.stop()
+                    raise
+                time.sleep(0.5)
+        self._started_mono = time.monotonic()
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
 

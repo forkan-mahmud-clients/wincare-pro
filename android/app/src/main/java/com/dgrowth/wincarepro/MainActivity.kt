@@ -128,6 +128,10 @@ class MainActivity : Activity() {
     @Volatile private var lastSeq = 0L
     @Volatile private var activeScreenConn: HttpURLConnection? = null
     @Volatile private var watchdogForcedFor = 0L
+    // ---- install resilience (0.1.7) ----
+    @Volatile private var streamNotice = StreamLogic.Notice.NONE
+    @Volatile private var lastHealthOkMs = 0L  // last /api/health answer
+    private var fsNoticeView: TextView? = null // centre overlay (fullscreen)
     private var appsBox: LinearLayout? = null
     private var launchersBox: LinearLayout? = null
     private var lastBitmap: Bitmap? = null
@@ -368,7 +372,7 @@ class MainActivity : Activity() {
         c.addView(status)
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.6 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.1.7 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -426,11 +430,70 @@ class MainActivity : Activity() {
 
     /** Transient disconnect: pairing stays saved, auto-reconnect runs. */
     private fun showReconnecting() {
-        ui.post {
-            if (inControl) statusView?.text =
-                "🔄 Reconnecting… pairing is saved, no new code needed"
-        }
+        showStreamNotice(StreamLogic.Notice.RECONNECTING)
         toast("Reconnecting to PC…")
+    }
+
+    /**
+     * 0.1.7: show WHY the picture is paused (UAC permission screen /
+     * PC busy installing / reconnecting) over the last frame, in
+     * simple Bengali + English. Toast only when the state changes,
+     * so an install does not spam toasts. NONE clears the overlay —
+     * the picture resumed by itself.
+     */
+    private fun showStreamNotice(notice: StreamLogic.Notice) {
+        val changed = notice != streamNotice
+        streamNotice = notice
+        val msg = StreamLogic.noticeMessage(notice)
+        ui.post {
+            if (inControl && msg.isNotEmpty()) statusView?.text = msg
+            fsNoticeView?.let {
+                it.text = msg
+                it.visibility = if (msg.isEmpty()) View.GONE else View.VISIBLE
+            }
+        }
+        if (changed && msg.isNotEmpty()) toast(msg, true)
+    }
+
+    /**
+     * Ask the PC "are you alive?" independently of screen capture.
+     * Returns the capture-state notice when health answers (PC alive,
+     * screen busy/permission), or null when the PC is unreachable.
+     * Short timeouts; called from the screen-loop thread on failure,
+     * throttled by the caller.
+     */
+    private fun probeHealth(): StreamLogic.Notice? {
+        return try {
+            val conn = URL("${base()}/api/health").openConnection()
+                as HttpURLConnection
+            conn.connectTimeout = 1500; conn.readTimeout = 1500
+            conn.useCaches = false
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            val code = conn.responseCode
+            val body = try {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.readText()
+            } catch (e: Exception) { null }
+            conn.disconnect()
+            when {
+                code == 200 -> {
+                    lastHealthOkMs = System.currentTimeMillis()
+                    val state = try {
+                        JSONObject(body ?: "").optJSONObject("capture")
+                            ?.optString("state")
+                    } catch (e: Exception) { null }
+                    val notice = StreamLogic.noticeForReason(state)
+                    // Alive but state ok/unknown while screen failed:
+                    // still patient — the PC is there, just busy.
+                    if (notice == StreamLogic.Notice.NONE)
+                        StreamLogic.Notice.PC_BUSY else notice
+                }
+                code == 401 && ReconnectLogic.isRevoked(code, body) -> {
+                    onUnauthorized(code, body); null
+                }
+                else -> null
+            }
+        } catch (e: Exception) { null }
     }
 
     /** Fire-and-forget ordered command; errors toast (throttled), 401 returns to pairing. */
@@ -583,7 +646,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.6 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.1.7 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -912,6 +975,24 @@ class MainActivity : Activity() {
         ageLp.leftMargin = dp(8); ageLp.bottomMargin = dp(8)
         frame.addView(age, ageLp)
 
+        // Centre notice over the last frame while the PC screen is
+        // paused (UAC permission / installing): clear Bengali +
+        // English, last frame stays visible behind it.
+        val notice = text("", 15f, true, Color.WHITE, Gravity.CENTER)
+        notice.background = rounded(Color.argb(200, 7, 22, 51), 16)
+        notice.setPadding(dp(18), dp(12), dp(18), dp(12))
+        notice.visibility = View.GONE
+        fsNoticeView = notice
+        val noticeLp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        noticeLp.gravity = Gravity.CENTER
+        noticeLp.leftMargin = dp(24); noticeLp.rightMargin = dp(24)
+        frame.addView(notice, noticeLp)
+        if (streamNotice != StreamLogic.Notice.NONE) {
+            notice.text = StreamLogic.noticeMessage(streamNotice)
+            notice.visibility = View.VISIBLE
+        }
+
         fsKbBar = kbBar
         val kbLp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -928,7 +1009,7 @@ class MainActivity : Activity() {
         if (!fullscreenActive) return
         fullscreenActive = false
         fsHideRunnable?.let { ui.removeCallbacks(it) }
-        fsView = null; fsToolbar = null; fsKbBar = null; fsOverlay = null; fsHandle = null; fsAgeView = null
+        fsView = null; fsToolbar = null; fsKbBar = null; fsOverlay = null; fsHandle = null; fsAgeView = null; fsNoticeView = null
         fsScale = 1f; fsPanX = 0f; fsPanY = 0f
         applyImmersive(false)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -1223,6 +1304,7 @@ class MainActivity : Activity() {
             var lastStatusAt = 0L
             var failStreak = 0
             var lastLagMs = -1L
+            var lastHealthProbeAt = 0L
             val buffer = ByteArrayOutputStream(256 * 1024)
             val chunk = ByteArray(64 * 1024)
             val decodeOpts = BitmapFactory.Options().apply {
@@ -1263,6 +1345,29 @@ class MainActivity : Activity() {
                             catch (e: InterruptedException) { break }
                             continue
                         }
+                        code == 503 -> {
+                            // PC alive, screen temporarily cannot be
+                            // captured (UAC permission prompt / busy
+                            // installing). Keep the last frame, show
+                            // why, retry patiently — never flash
+                            // "Reconnecting…" during an install.
+                            val errBody = try {
+                                conn.errorStream?.bufferedReader()?.readText()
+                            } catch (e: Exception) { null }
+                            val reason = StreamLogic.reasonFromBody(errBody)
+                                ?: conn.getHeaderField("X-Capture-State")
+                            conn.disconnect()
+                            failStreak = 0
+                            lastAliveMs = System.currentTimeMillis()
+                            lastHealthOkMs = lastAliveMs
+                            val notice = StreamLogic.noticeForReason(reason)
+                            showStreamNotice(
+                                if (notice == StreamLogic.Notice.NONE)
+                                    StreamLogic.Notice.PC_BUSY else notice)
+                            try { Thread.sleep(StreamLogic.BUSY_RETRY_MS) }
+                            catch (e: InterruptedException) { break }
+                            continue
+                        }
                         code == 304 -> {
                             // Screen unchanged: connection is alive, the
                             // frame on screen is current. No decode, no GC.
@@ -1270,7 +1375,14 @@ class MainActivity : Activity() {
                             failStreak = 0
                             lastAliveMs = System.currentTimeMillis()
                             lastLagMs = lastAliveMs - started
+                            val state = conn.getHeaderField("X-Capture-State")
                             conn.disconnect()
+                            if (state == "ok") {
+                                if (streamNotice != StreamLogic.Notice.NONE)
+                                    showStreamNotice(StreamLogic.Notice.NONE)
+                            } else if (state == "pc_busy") {
+                                showStreamNotice(StreamLogic.Notice.PC_BUSY)
+                            }
                         }
                         code == 200 -> {
                             buffer.reset()
@@ -1283,10 +1395,19 @@ class MainActivity : Activity() {
                             }
                             val seq = conn.getHeaderField("X-Frame-Seq")
                                 ?.toLongOrNull() ?: 0L
+                            val capState = conn.getHeaderField("X-Capture-State")
                             conn.disconnect()
                             failStreak = 0
                             lastAliveMs = System.currentTimeMillis()
                             lastLagMs = lastAliveMs - started
+                            // Picture is flowing again: clear the
+                            // paused notice (busy = frames still
+                            // coming, just slow during install).
+                            if (capState == "pc_busy") {
+                                showStreamNotice(StreamLogic.Notice.PC_BUSY)
+                            } else if (streamNotice != StreamLogic.Notice.NONE) {
+                                showStreamNotice(StreamLogic.Notice.NONE)
+                            }
                             if (StreamLogic.acceptSeq(seq, lastSeq)) {
                                 if (seq > 0) lastSeq = seq
                                 val bytes = buffer.toByteArray()
@@ -1310,22 +1431,51 @@ class MainActivity : Activity() {
                         }
                         else -> {
                             conn.disconnect()
-                            showReconnecting()
-                            failStreak++
-                            try { Thread.sleep(StreamLogic.backoffMs(failStreak)) }
-                            catch (e: InterruptedException) { break }
+                            // Unknown error: ask health whether the
+                            // PC is alive-but-busy before declaring
+                            // a reconnect (install saturation can
+                            // surface as odd errors on a weak PC).
+                            val nowMs = System.currentTimeMillis()
+                            val notice = if (nowMs - lastHealthProbeAt > 2000) {
+                                lastHealthProbeAt = nowMs; probeHealth()
+                            } else null
+                            if (notice != null) {
+                                lastAliveMs = System.currentTimeMillis()
+                                showStreamNotice(notice)
+                                try { Thread.sleep(StreamLogic.BUSY_RETRY_MS) }
+                                catch (e: InterruptedException) { break }
+                            } else {
+                                showReconnecting()
+                                failStreak++
+                                try { Thread.sleep(StreamLogic.backoffMs(failStreak)) }
+                                catch (e: InterruptedException) { break }
+                            }
                             continue
                         }
                     }
                 } catch (e: Exception) {
                     // Network drop / PC asleep / watchdog forced the
-                    // socket closed: pairing untouched, retry quickly.
+                    // socket closed. First check health: if the PC
+                    // answers, it is alive-but-busy (installing) —
+                    // wait patiently. Only a dead health check is a
+                    // real reconnect. Pairing untouched either way.
                     try { activeScreenConn?.disconnect() } catch (x: Exception) { }
                     if (polling && gen == screenGeneration) {
-                        showReconnecting()
-                        failStreak++
-                        try { Thread.sleep(StreamLogic.backoffMs(failStreak)) }
-                        catch (ie: InterruptedException) { break }
+                        val nowMs = System.currentTimeMillis()
+                        val notice = if (nowMs - lastHealthProbeAt > 2000) {
+                            lastHealthProbeAt = nowMs; probeHealth()
+                        } else null
+                        if (notice != null) {
+                            lastAliveMs = System.currentTimeMillis()
+                            showStreamNotice(notice)
+                            try { Thread.sleep(StreamLogic.BUSY_RETRY_MS) }
+                            catch (ie: InterruptedException) { break }
+                        } else {
+                            showReconnecting()
+                            failStreak++
+                            try { Thread.sleep(StreamLogic.backoffMs(failStreak)) }
+                            catch (ie: InterruptedException) { break }
+                        }
                         continue
                     } else break
                 } finally {
@@ -1340,22 +1490,25 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Watchdog: if no frame response (200/304) for >2 s, say so
-     * ("Reconnecting…") and force the stuck connection closed so the
-     * loop immediately makes a fresh one. Also keeps the subtle
-     * frame-age pill current. Never a silent frozen picture.
+     * Watchdog: if no frame response for >2 s AND the PC health
+     * check is also dead, say "Reconnecting…" and force the stuck
+     * connection closed so the loop makes a fresh one. While health
+     * answers (PC alive — UAC prompt open / busy installing) it
+     * waits patiently and shows the busy/permission notice instead.
+     * Also keeps the frame-age pill current. Never a silent freeze.
      */
     private fun startWatchdog(gen: Int) {
         val tick = object : Runnable {
             override fun run() {
                 if (!polling || gen != screenGeneration) return
                 val now = System.currentTimeMillis()
-                fsAgeView?.text = StreamLogic.ageLabel(now, lastFrameMs, lastAliveMs)
-                if (StreamLogic.isStalled(now, lastAliveMs) &&
+                fsAgeView?.text = StreamLogic.ageLabel(
+                    now, lastFrameMs, lastAliveMs, streamNotice)
+                if (StreamLogic.shouldForceReconnect(
+                        now, lastAliveMs, lastHealthOkMs) &&
                     watchdogForcedFor != lastAliveMs) {
                     watchdogForcedFor = lastAliveMs
-                    if (inControl) statusView?.text =
-                        "🔄 Reconnecting… pairing is saved, no new code needed"
+                    showStreamNotice(StreamLogic.Notice.RECONNECTING)
                     try { activeScreenConn?.disconnect() } catch (e: Exception) { }
                 }
                 ui.postDelayed(this, 500)
@@ -2216,7 +2369,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.1.6", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.1.7", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2318,7 +2471,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.1.6 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.1.7 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }
