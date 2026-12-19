@@ -2,6 +2,8 @@ package com.dgrowth.wincarepro
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Intent
 import android.content.IntentFilter
@@ -132,6 +134,12 @@ class MainActivity : Activity() {
     @Volatile private var streamNotice = StreamLogic.Notice.NONE
     @Volatile private var lastHealthOkMs = 0L  // last /api/health answer
     @Volatile private var lastGoodFrameMs = 0L // last 200/304 (0.1.8 notice gate)
+    // ---- self-healing / rediscovery (0.2.0) ----
+    @Volatile private var pcId: String = ""
+    @Volatile private var pcHostname: String = ""
+    @Volatile private var lastRediscoveryMs = 0L
+    @Volatile private var rediscovering = false
+    @Volatile private var lastInputBlockedToastAt = 0L
     private var appsBox: LinearLayout? = null
     private var launchersBox: LinearLayout? = null
     private var lastBitmap: Bitmap? = null
@@ -155,6 +163,8 @@ class MainActivity : Activity() {
         (HostParser.parse(host, port.toString()) as? HostParser.Result.Ok)
             ?.parsed?.let { host = it.host; port = it.port }
         token = prefs.getString("token", "") ?: ""
+        pcId = prefs.getString("pc_id", "") ?: ""
+        pcHostname = prefs.getString("pc_hostname", "") ?: ""
         fsTrackpad = prefs.getBoolean("fs_trackpad", false)
         fsMode = prefs.getInt("fs_mode", FullscreenMath.MODE_STRETCH)
         if (fsMode !in 0..2) fsMode = FullscreenMath.MODE_STRETCH
@@ -340,7 +350,8 @@ class MainActivity : Activity() {
                             val body = JSONObject().put("code", code).put("device_name", name)
                             val (codeHttp, resp) = http("POST", h, p, "/api/pair", body.toString(), null)
                             if (codeHttp == 200) {
-                                val tok = JSONObject(resp).optString("token")
+                                val o = JSONObject(resp)
+                                val tok = o.optString("token")
                                 if (tok.isEmpty()) {
                                     ui.post { status.text =
                                         "PC থেকে সাড়া পাওয়া যায়নি। আবার চেষ্টা করুন। " +
@@ -348,7 +359,11 @@ class MainActivity : Activity() {
                                     return@execute
                                 }
                                 host = h; port = p; token = tok
+                                pcId = o.optString("pc_id", pcId)
+                                pcHostname = o.optString("hostname", pcHostname)
                                 prefs.edit().putString("host", h).putInt("port", p)
+                                    .putString("pc_id", pcId)
+                                    .putString("pc_hostname", pcHostname)
                                     .putString("token", tok).putString("device_name", name).apply()
                                 ui.post { toast("Paired ✓", true); showControl() }
                             } else {
@@ -372,7 +387,7 @@ class MainActivity : Activity() {
         c.addView(status)
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.8 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.0 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -454,6 +469,152 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Remember which PC is ours (rediscovery identity, 0.2.0). */
+    private fun rememberPcIdentity(obj: JSONObject?) {
+        if (obj == null) return
+        val id = obj.optString("pc_id", "")
+        val name = obj.optString("hostname", "")
+        var changed = false
+        if (id.isNotEmpty() && id != pcId) { pcId = id; changed = true }
+        if (name.isNotEmpty() && name != pcHostname) {
+            pcHostname = name; changed = true
+        }
+        if (changed) prefs.edit().putString("pc_id", pcId)
+            .putString("pc_hostname", pcHostname).apply()
+    }
+
+    /**
+     * PC rediscovery after an IP change (0.2.0): scan the saved
+     * subnet on the saved port. Identity first WITHOUT the token;
+     * only a matching WinCare PC gets the token health check, and
+     * only a 200 (token accepted = our own PC) updates the saved
+     * host. Runs on the screen-loop thread; parallel probes keep
+     * a /24 scan to a few seconds. Returns true when found.
+     */
+    private fun rediscoverPc(): Boolean {
+        if (rediscovering || token.isEmpty()) return false
+        val candidates = RediscoveryLogic.candidates(host)
+        if (candidates.isEmpty()) return false
+        rediscovering = true
+        lastRediscoveryMs = System.currentTimeMillis()
+        val oldHost = host
+        ui.post {
+            if (inControl) statusView?.text =
+                RediscoveryLogic.searchingMessage(oldHost)
+        }
+        try {
+            val pool = Executors.newFixedThreadPool(32)
+            val found = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val latch = java.util.concurrent.CountDownLatch(candidates.size)
+            for (candidate in candidates) {
+                pool.execute {
+                    try {
+                        if (found.get() == null) {
+                            val conn = URL("http://$candidate:$port/api/identity")
+                                .openConnection() as HttpURLConnection
+                            conn.connectTimeout = 350; conn.readTimeout = 350
+                            conn.useCaches = false
+                            val code = conn.responseCode
+                            val body = try {
+                                (if (code in 200..299) conn.inputStream
+                                 else conn.errorStream)
+                                    ?.bufferedReader()?.readText()
+                            } catch (e: Exception) { null }
+                            conn.disconnect()
+                            if (code == 200 && body != null) {
+                                val o = JSONObject(body)
+                                if (RediscoveryLogic.isCandidate(
+                                        o.optString("server"),
+                                        o.optString("pc_id"), pcId)) {
+                                    // Token proof: only our PC accepts it.
+                                    val (hcode, hbody) = http(
+                                        "GET", candidate, port,
+                                        "/api/health", null, token)
+                                    if (hcode == 200) {
+                                        rememberPcIdentity(JSONObject(hbody))
+                                        found.compareAndSet(null, candidate)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) { /* not our PC / unreachable */ }
+                    latch.countDown()
+                }
+            }
+            latch.await(20, java.util.concurrent.TimeUnit.SECONDS)
+            pool.shutdownNow()
+            val newHost = found.get() ?: return false
+            host = newHost
+            lastSeq = 0L
+            prefs.edit().putString("host", newHost).apply()
+            ui.post {
+                if (inControl) statusView?.text =
+                    "🟢 PC পাওয়া গেছে — নতুন IP $newHost, reconnect হচ্ছে…"
+                toast("PC found at $newHost — reconnecting", true)
+            }
+            return true
+        } catch (e: Exception) {
+            return false
+        } finally {
+            rediscovering = false
+        }
+    }
+
+    /** Copy text to the phone clipboard (Copy-log buttons). */
+    private fun copyToClipboard(label: String, text: String) {
+        try {
+            val cm = getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+            toast("Copied — paste anywhere to send", true)
+        } catch (e: Exception) {
+            toast("Copy failed: ${e.message}", true)
+        }
+    }
+
+    /**
+     * "Test touch" (0.2.0): ask the PC to move its cursor and back.
+     * Shows the real result — moved, or blocked because the
+     * foreground app runs as administrator (Windows blocks touch
+     * into it) — in clear Bengali, instead of taps silently doing
+     * nothing after an install.
+     */
+    private fun testTouch() {
+        ioExec.execute {
+            try {
+                val (code, resp) = api("POST", "/api/input-test", "{}")
+                val o = try { JSONObject(resp) } catch (e: Exception) { JSONObject() }
+                val msg = when {
+                    code == 200 && o.optBoolean("ok") ->
+                        "✅ Touch কাজ করছে — PC-র cursor নড়েছে"
+                    o.optString("reason") == "foreground_elevated" ||
+                        o.optBoolean("blocked") -> {
+                        val fg = o.optJSONObject("foreground")
+                        val app = fg?.optString("process")?.ifEmpty { null }
+                            ?: fg?.optString("title")?.ifEmpty { null }
+                            ?: "একটা app"
+                        "🔐 $app Administrator হিসেবে চলছে — Windows ওতে " +
+                            "touch ঢুকতে দেয় না। App-টা বন্ধ করুন বা " +
+                            "সাধারণভাবে চালান, তাহলেই touch কাজ করবে।"
+                    }
+                    code == 404 ->
+                        "PC-র WinCare আপডেট লাগবে (0.2.0) touch test-এর জন্য"
+                    else -> "⚠️ Touch test: ${o.optString("detail")
+                        .ifEmpty { o.optString("reason").ifEmpty { "code $code" } }}"
+                }
+                ui.post {
+                    if (inControl) statusView?.text = msg
+                    toast(msg, true)
+                }
+            } catch (e: Exception) {
+                ui.post {
+                    val msg = "🔄 PC পাওয়া যাচ্ছে না — reconnect চেষ্টা চলছে"
+                    if (inControl) statusView?.text = msg
+                    toast(msg, true)
+                }
+            }
+        }
+    }
+
     /**
      * Ask the PC "are you alive?" independently of screen capture.
      * Returns the capture-state notice when health answers (PC alive,
@@ -477,6 +638,8 @@ class MainActivity : Activity() {
             when {
                 code == 200 -> {
                     lastHealthOkMs = System.currentTimeMillis()
+                    try { rememberPcIdentity(JSONObject(body ?: "")) }
+                    catch (e: Exception) { }
                     val state = try {
                         JSONObject(body ?: "").optJSONObject("capture")
                             ?.optString("state")
@@ -502,6 +665,19 @@ class MainActivity : Activity() {
                 val (code, resp) = api("POST", path, body.toString())
                 when {
                     code == 401 -> onUnauthorized(code, resp)
+                    code == 503 && resp.contains("input_blocked") -> {
+                        // Windows blocked the tap (elevated foreground
+                        // app). Say it clearly in Bengali, throttled.
+                        val nowMs = System.currentTimeMillis()
+                        val msg = "🔐 সামনের app Administrator হিসেবে " +
+                            "চলছে — Windows touch ঢুকতে দিচ্ছে না। " +
+                            "App বন্ধ/সাধারণভাবে চালালে touch কাজ করবে।"
+                        ui.post { if (inControl) statusView?.text = msg }
+                        if (nowMs - lastInputBlockedToastAt > 10_000) {
+                            lastInputBlockedToastAt = nowMs
+                            toast(msg, true)
+                        }
+                    }
                     code !in 200..299 -> {
                         val err = try { JSONObject(resp).optString("error") } catch (e: Exception) { "" }
                         toast((label ?: "Command") + " failed ($code)" + if (err.isNotEmpty()) ": $err" else "")
@@ -533,6 +709,9 @@ class MainActivity : Activity() {
         root.addView(statusCard, lp(top = 14))
         root.addView(button("🧾 Connection log — কেন disconnect হলো?", CARD2) {
             showConnectionLog()
+        }, lp(top = 10))
+        root.addView(button("👆 Test touch — touch কাজ করে কিনা দেখুন", GREEN) {
+            testTouch()
         }, lp(top = 10))
 
         // Live screen
@@ -648,7 +827,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.8 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.0 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -1441,6 +1620,17 @@ class MainActivity : Activity() {
                     // real reconnect. Pairing untouched either way.
                     try { activeScreenConn?.disconnect() } catch (x: Exception) { }
                     if (polling && gen == screenGeneration) {
+                        // IP may have changed (install/network reset):
+                        // after a few failures, scan the subnet for
+                        // our PC (identity + token proof) and follow
+                        // it. Retries forever, cap 5 s — never gives
+                        // up silently while this screen is open.
+                        if (RediscoveryLogic.shouldScan(
+                                failStreak + 1, System.currentTimeMillis(),
+                                lastRediscoveryMs) && rediscoverPc()) {
+                            failStreak = 0
+                            continue
+                        }
                         val nowMs = System.currentTimeMillis()
                         val notice = if (nowMs - lastHealthProbeAt > 2000) {
                             lastHealthProbeAt = nowMs; probeHealth()
@@ -1882,6 +2072,13 @@ class MainActivity : Activity() {
         root.addView(header("🧾 Connection log", "PC থেকে শেষ ঘটনাগুলো"))
         val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
         box.addView(text("Loading…", 14f, false, MUTED))
+        // Copy log (0.2.0): paste/send the whole install-period log
+        // instead of screenshotting the list.
+        var logText = ""
+        root.addView(button("📋 Copy log — পাঠানোর জন্য copy করুন", GREEN) {
+            if (logText.isNotEmpty()) copyToClipboard("WinCare log", logText)
+            else toast("Log এখনো আসেনি / PC পাওয়া যাচ্ছে না", true)
+        }, lp(top = 12))
         root.addView(box, lp(top = 12))
         openWindow("Connection log", "🧾", root)
         ioExec.execute {
@@ -1895,10 +2092,15 @@ class MainActivity : Activity() {
                         lines.add("${o.optString("time")}  ${o.optString("event")}  ${o.optString("detail")}")
                     }
                 }
+                // Oldest-first plain text for copying/sending.
+                logText = (listOf(
+                    "WinCare Pro 0.2.0 connection log — $host:$port" +
+                        if (pcHostname.isNotEmpty()) " ($pcHostname)" else "") +
+                    lines.reversed()).joinToString("\n")
                 ui.post {
                     box.removeAllViews()
                     if (lines.isEmpty()) box.addView(text(
-                        "Log খালি / PC-র WinCare আপডেট লাগতে পারে (0.1.9+).", 14f, false, MUTED))
+                        "Log খালি / PC-র WinCare আপডেট লাগতে পারে (0.2.0+).", 14f, false, MUTED))
                     lines.forEach { box.addView(text(it, 12f, false, MUTED), lp(bottom = 6)) }
                 }
             } catch (e: Exception) {
@@ -1917,6 +2119,7 @@ class MainActivity : Activity() {
                 if (code == 401) { onUnauthorized(code, resp); return@execute }
                 if (code != 200) return@execute
                 val o = JSONObject(resp)
+                rememberPcIdentity(o)
                 val hostName = o.optString("host", host)
                 val battery = if (o.has("battery") && !o.isNull("battery"))
                     "🔋 ${o.optInt("battery")}%" + if (o.optBoolean("plugged")) " (plugged)" else "" else ""
@@ -2381,7 +2584,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.1.8", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.2.0", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2483,7 +2686,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.1.8 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.2.0 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }

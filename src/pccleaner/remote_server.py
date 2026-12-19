@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import io
 import json
+import queue
 import os
 import shutil
 import socket
@@ -47,7 +48,7 @@ from . import __version__
 from . import file_transfer as ft
 from .connlog import log_event, recent_events
 from .pairing import PairingManager
-from .storage import log_activity
+from .storage import log_activity, pc_id
 from .windows_api import IS_WINDOWS, close_process, system_info, top_processes
 
 try:
@@ -68,8 +69,74 @@ def lan_ip() -> str:
 
 
 # ------------------------------------------------------------- input (Windows)
+class InputBlocked(Exception):
+    """Input could not be injected; `reason` is a stable code.
+
+    The big one after installing an app (0.2.0 diagnosis): the
+    installer / newly installed app runs ELEVATED (administrator),
+    and Windows UIPI silently blocks a non-elevated program's
+    SendInput/SetCursorPos into it. The tap reached the PC, the API
+    answered ok, and nothing happened — "touch not working" with no
+    error anywhere. Now every injection checks its result and the
+    foreground window's elevation, and the phone is told plainly.
+    """
+
+    def __init__(self, reason: str, detail: str = "",
+                 foreground: dict | None = None):
+        super().__init__(detail or reason)
+        self.reason = reason
+        self.detail = detail
+        self.foreground = foreground or {}
+
+
+def _process_elevated(pid: int) -> bool | None:
+    """True/False: does process `pid` run with an elevated token?
+    None when it cannot be determined (non-Windows / access denied —
+    access denied on a same-session process usually means it IS
+    elevated relative to us, handled by the caller)."""
+    if not IS_WINDOWS or not pid:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        advapi32 = ctypes.windll.advapi32
+        PROCESS_QUERY_LIMITED = 0x1000
+        TOKEN_QUERY = 0x0008
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED, False, pid)
+        if not handle:
+            return None
+        try:
+            token = wintypes.HANDLE()
+            if not advapi32.OpenProcessToken(handle, TOKEN_QUERY,
+                                             ctypes.byref(token)):
+                return None
+            try:
+                elevation = wintypes.DWORD(0)
+                returned = wintypes.DWORD(0)
+                # TokenElevation = 20
+                if not advapi32.GetTokenInformation(
+                        token, 20, ctypes.byref(elevation),
+                        ctypes.sizeof(elevation), ctypes.byref(returned)):
+                    return None
+                return bool(elevation.value)
+            finally:
+                kernel32.CloseHandle(token)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
 class InputInjector:
-    """Mouse/keyboard injection via SendInput on Windows; no-op elsewhere."""
+    """Mouse/keyboard injection via SendInput on Windows; no-op elsewhere.
+
+    0.2.0: every call verifies its result (SendInput return count,
+    SetCursorPos return) and checks for an elevated foreground app
+    (UIPI block) BEFORE injecting, raising InputBlocked with a
+    reason instead of silently doing nothing.
+    """
 
     VK = {"enter": 0x0D, "backspace": 0x08, "tab": 0x09, "esc": 0x1B,
           "win": 0x5B, "space": 0x20, "left": 0x25, "up": 0x26, "right": 0x27,
@@ -82,6 +149,7 @@ class InputInjector:
 
     def __init__(self) -> None:
         self.available = IS_WINDOWS
+        self._self_elevated: bool | None = None
         if IS_WINDOWS:
             import ctypes
             from ctypes import wintypes
@@ -112,8 +180,142 @@ class InputInjector:
             self._MOUSEINPUT, self._KEYBDINPUT, self._INPUT = MOUSEINPUT, KEYBDINPUT, INPUT
             self._POINT = wintypes.POINT
 
+    # -- diagnostics ---------------------------------------------------
+    def self_elevated(self) -> bool | None:
+        if self._self_elevated is None and IS_WINDOWS:
+            self._self_elevated = _process_elevated(os.getpid())
+        return self._self_elevated
+
+    def foreground_info(self) -> dict:
+        """Foreground window + elevation vs us (UIPI diagnosis)."""
+        info = {"available": self.available, "title": "", "process": "",
+                "pid": 0, "elevated": None,
+                "self_elevated": self.self_elevated(),
+                "blocked": False, "reason": ""}
+        if not IS_WINDOWS:
+            return info
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = self._user32
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return info
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            info["pid"] = int(pid.value)
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                info["title"] = buf.value[:120]
+            if psutil is not None and pid.value:
+                try:
+                    info["process"] = psutil.Process(pid.value).name()
+                except Exception:
+                    pass
+            elevated = _process_elevated(int(pid.value))
+            info["elevated"] = elevated
+            if elevated and not info["self_elevated"]:
+                # UIPI: Windows will silently drop our SendInput
+                # into this window. Say so instead of pretending.
+                info["blocked"] = True
+                info["reason"] = "foreground_elevated"
+        except Exception:
+            pass
+        return info
+
+    def _check_blocked(self) -> dict:
+        info = self.foreground_info()
+        if info.get("blocked"):
+            name = info.get("process") or info.get("title") or "app"
+            raise InputBlocked(
+                "foreground_elevated",
+                f"{name} is running as administrator; Windows blocks "
+                "touch/keyboard into it from a normal app",
+                foreground=info)
+        return info
+
+    def cursor_pos(self):
+        if not IS_WINDOWS:
+            return None
+        pt = self._POINT()
+        if not self._user32.GetCursorPos(self._ctypes.byref(pt)):
+            return None
+        return int(pt.x), int(pt.y)
+
+    def health(self) -> dict:
+        info = self.foreground_info()
+        pos = self.cursor_pos()
+        return {"available": self.available,
+                "cursor": list(pos) if pos else None,
+                "screen": list(self.screen_size()) if IS_WINDOWS else None,
+                "foreground": info,
+                "blocked": bool(info.get("blocked")),
+                "reason": info.get("reason", "")}
+
+    def self_test(self) -> dict:
+        """Move the PC cursor a little and back; report what happened.
+
+        This is the phone's "Test touch" button: it proves the whole
+        input path (API -> worker -> SetCursorPos) without clicking
+        anything, and surfaces the elevated-foreground block with a
+        clear reason instead of a silent no-op.
+        """
+        result = {"ok": False, "available": self.available,
+                  "moved": False, "before": None, "after": None,
+                  "blocked": False, "reason": "", "detail": "",
+                  "foreground": self.foreground_info()}
+        if not IS_WINDOWS:
+            result["reason"] = "not_windows"
+            result["detail"] = "input injection is Windows-only"
+            return result
+        before = self.cursor_pos()
+        result["before"] = list(before) if before else None
+        if result["foreground"].get("blocked"):
+            result["blocked"] = True
+            result["reason"] = "foreground_elevated"
+            name = (result["foreground"].get("process")
+                    or result["foreground"].get("title") or "app")
+            result["detail"] = (
+                f"{name} is running as administrator; Windows blocks "
+                "touch into it. Close it or run it normally.")
+            return result
+        if before is None:
+            result["reason"] = "cursor_unavailable"
+            return result
+        w, h = self.screen_size()
+        step = 24
+        target_x = before[0] + step if before[0] + step < w else before[0] - step
+        if not self._user32.SetCursorPos(int(target_x), int(before[1])):
+            result["reason"] = "set_cursor_failed"
+            result["detail"] = "Windows refused to move the cursor"
+            return result
+        time.sleep(0.05)
+        after = self.cursor_pos()
+        result["after"] = list(after) if after else None
+        result["moved"] = bool(after and after[0] != before[0])
+        # Put the cursor back where the user left it.
+        self._user32.SetCursorPos(int(before[0]), int(before[1]))
+        result["ok"] = result["moved"]
+        if not result["moved"]:
+            result["reason"] = "cursor_did_not_move"
+            result["detail"] = ("cursor did not move — an elevated app "
+                                "or the secure desktop may be blocking")
+            result["blocked"] = True
+        return result
+
+    # -- injection (all result-checked) --------------------------------
     def _send(self, inp) -> None:
-        self._user32.SendInput(1, self._ctypes.byref(inp), self._ctypes.sizeof(self._INPUT))
+        sent = self._user32.SendInput(1, self._ctypes.byref(inp),
+                                      self._ctypes.sizeof(self._INPUT))
+        if not sent:
+            raise InputBlocked(
+                "send_input_failed",
+                "Windows dropped the input (SendInput returned 0) — "
+                "elevated foreground app or secure desktop",
+                foreground=self.foreground_info())
 
     def _key(self, vk=0, scan=0, flags=0) -> None:
         inp = self._INPUT(type=1)
@@ -132,8 +334,12 @@ class InputInjector:
         if not self.available:
             return
         w, h = self.screen_size()
-        self._user32.SetCursorPos(int(max(0.0, min(1.0, fx)) * (w - 1)),
-                                  int(max(0.0, min(1.0, fy)) * (h - 1)))
+        x = int(max(0.0, min(1.0, fx)) * (w - 1))
+        y = int(max(0.0, min(1.0, fy)) * (h - 1))
+        if not self._user32.SetCursorPos(x, y):
+            raise InputBlocked("set_cursor_failed",
+                               f"SetCursorPos({x},{y}) refused",
+                               foreground=self.foreground_info())
 
     def move_by(self, fdx, fdy):
         if not self.available:
@@ -141,12 +347,17 @@ class InputInjector:
         w, h = self.screen_size()
         pt = self._POINT()
         self._user32.GetCursorPos(self._ctypes.byref(pt))
-        self._user32.SetCursorPos(int(max(0, min(w - 1, pt.x + fdx * w))),
-                                  int(max(0, min(h - 1, pt.y + fdy * h))))
+        x = int(max(0, min(w - 1, pt.x + fdx * w)))
+        y = int(max(0, min(h - 1, pt.y + fdy * h)))
+        if not self._user32.SetCursorPos(x, y):
+            raise InputBlocked("set_cursor_failed",
+                               f"SetCursorPos({x},{y}) refused",
+                               foreground=self.foreground_info())
 
     def click(self, fx=None, fy=None, button="left", double=False):
         if not self.available:
             return
+        self._check_blocked()
         if fx is not None and fy is not None:
             self.move_to(fx, fy)
             time.sleep(0.03)
@@ -159,16 +370,20 @@ class InputInjector:
     def mouse_button(self, action, button="left"):
         if not self.available:
             return
+        self._check_blocked()
         down, up = (0x0002, 0x0004) if button == "left" else (0x0008, 0x0010)
         self._mouse(down if action == "down" else up)
 
     def scroll(self, delta):
-        if self.available:
-            self._mouse(0x0800, delta)
+        if not self.available:
+            return
+        self._check_blocked()
+        self._mouse(0x0800, delta)
 
     def press(self, combo):
         if not self.available:
             return
+        self._check_blocked()
         names = [n for n in combo.lower().split("+") if n in self.VK]
         vks = [self.VK[n] for n in names]
         for vk in vks:
@@ -179,6 +394,7 @@ class InputInjector:
     def type_text(self, text):
         if not self.available:
             return
+        self._check_blocked()
         for ch in text[:500]:
             if ch == "\n":
                 self.press("enter")
@@ -189,6 +405,93 @@ class InputInjector:
                 self._key(0, code, 4)
                 self._key(0, code, 4 | 2)
             time.sleep(0.005)
+
+
+class InputWorker:
+    """Dedicated input thread with self-healing (0.2.0).
+
+    Input used to run on HTTP handler threads: an exception or a
+    wedged SendInput during an install could silently eat taps.
+    Now one worker thread owns injection, every command's result is
+    reported back to the phone, errors are logged with their reason,
+    and if the thread ever dies it is restarted on the next command.
+    """
+
+    def __init__(self, injector) -> None:
+        self.injector = injector
+        self._queue: queue.Queue = queue.Queue(maxsize=64)
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self.restarts = 0
+        self.commands = 0
+        self.errors = 0
+        self.last_error = ""
+        self.last_error_at = 0.0
+        self._ensure_thread()
+
+    def _ensure_thread(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            if self._thread is not None:
+                self.restarts += 1
+                log_event("input_thread_restarted",
+                          f"restart #{self.restarts}")
+            self._thread = threading.Thread(target=self._run, daemon=True,
+                                            name="wincare-input")
+            self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            fn, done, box = item
+            try:
+                box["result"] = fn()
+            except BaseException as exc:  # report, never die silently
+                box["error"] = exc
+                self.errors += 1
+                reason = getattr(exc, "reason", type(exc).__name__)
+                self.last_error = f"{reason}: {exc}"
+                self.last_error_at = time.time()
+                log_event("input_error", self.last_error[:300])
+            finally:
+                self.commands += 1
+                done.set()
+
+    def submit(self, fn, timeout: float = 3.0):
+        """Run fn on the input thread; raise its error to the caller.
+        A dead thread is restarted first (auto-recover)."""
+        self._ensure_thread()
+        done = threading.Event()
+        box: dict = {}
+        try:
+            self._queue.put_nowait((fn, done, box))
+        except queue.Full:
+            raise InputBlocked("input_queue_full",
+                               "too many input commands queued")
+        if not done.wait(timeout):
+            # Worker wedged (e.g. SendInput stuck during install):
+            # log it and let the next submit restart the thread by
+            # abandoning this one — daemon thread, queue replaced.
+            log_event("input_timeout",
+                      f"no result in {timeout:.0f}s; recycling input thread")
+            with self._lock:
+                self._thread = None
+                self._queue = queue.Queue(maxsize=64)
+            raise InputBlocked("input_timeout",
+                               "PC input did not answer; try again")
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def health(self) -> dict:
+        alive = bool(self._thread and self._thread.is_alive())
+        return {"thread_alive": alive, "restarts": self.restarts,
+                "commands": self.commands, "errors": self.errors,
+                "last_error": self.last_error,
+                "injector": self.injector.health()}
 
 
 # ------------------------------------------------- capture failure states
@@ -256,6 +559,103 @@ def input_desktop_name() -> str | None:
         return None
 
 
+def _grab_gdi(Image):
+    """Fallback capture via Win32 GDI BitBlt (0.2.0).
+
+    After display/UAC/installer changes ImageGrab can keep failing
+    on stale DC handles; a fresh GDI grab with brand-new DCs often
+    works when ImageGrab does not. All handles are created and
+    released per call — nothing cached to go stale.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    width = user32.GetSystemMetrics(0)
+    height = user32.GetSystemMetrics(1)
+    if width <= 0 or height <= 0:
+        raise CaptureUnavailable(CAPTURE_FAILED)
+    screen_dc = user32.GetDC(0)
+    if not screen_dc:
+        raise CaptureUnavailable(CAPTURE_FAILED)
+    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+    bitmap = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
+    if not mem_dc or not bitmap:
+        if bitmap:
+            gdi32.DeleteObject(bitmap)
+        if mem_dc:
+            gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(0, screen_dc)
+        raise CaptureUnavailable(CAPTURE_FAILED)
+    old = gdi32.SelectObject(mem_dc, bitmap)
+    try:
+        SRCCOPY = 0x00CC0020
+        if not gdi32.BitBlt(mem_dc, 0, 0, width, height,
+                            screen_dc, 0, 0, SRCCOPY):
+            raise CaptureUnavailable(CAPTURE_FAILED)
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [("biSize", wintypes.DWORD),
+                        ("biWidth", wintypes.LONG),
+                        ("biHeight", wintypes.LONG),
+                        ("biPlanes", wintypes.WORD),
+                        ("biBitCount", wintypes.WORD),
+                        ("biCompression", wintypes.DWORD),
+                        ("biSizeImage", wintypes.DWORD),
+                        ("biXPelsPerMeter", wintypes.LONG),
+                        ("biYPelsPerMeter", wintypes.LONG),
+                        ("biClrUsed", wintypes.DWORD),
+                        ("biClrImportant", wintypes.DWORD)]
+
+        header = BITMAPINFOHEADER()
+        header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        header.biWidth = width
+        header.biHeight = -height  # top-down
+        header.biPlanes = 1
+        header.biBitCount = 32
+        header.biCompression = 0  # BI_RGB
+        buf = ctypes.create_string_buffer(width * height * 4)
+        lines = gdi32.GetDIBits(mem_dc, bitmap, 0, height, buf,
+                                ctypes.byref(header), 0)
+        if not lines:
+            raise CaptureUnavailable(CAPTURE_FAILED)
+        img = Image.frombuffer("RGBX", (width, height), buf,
+                               "raw", "BGRX", 0, 1)
+        return img.convert("RGB")
+    finally:
+        gdi32.SelectObject(mem_dc, old)
+        gdi32.DeleteObject(bitmap)
+        gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(0, screen_dc)
+
+
+def _grab_image(Image, ImageGrab):
+    """Primary ImageGrab, then fresh-handle fallbacks (0.2.0).
+
+    Display mode changes, UAC desktop switches and installer
+    restarts can leave the first grab path failing while another
+    works. Try each in turn; only give up when all fail.
+    """
+    errors = []
+    for attempt in ("grab", "grab_all", "gdi"):
+        try:
+            if attempt == "grab":
+                return ImageGrab.grab()
+            if attempt == "grab_all":
+                try:
+                    return ImageGrab.grab(all_screens=True)
+                except TypeError:
+                    continue
+            if IS_WINDOWS:
+                return _grab_gdi(Image)
+        except CaptureUnavailable:
+            raise
+        except Exception as exc:
+            errors.append(f"{attempt}:{type(exc).__name__}")
+    raise CaptureUnavailable(CAPTURE_FAILED)
+
+
 def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
                    force_encode: bool = True):
     """Grab + resize + (maybe) JPEG-encode one frame.
@@ -283,7 +683,9 @@ def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
     except Exception:
         raise CaptureUnavailable(CAPTURE_FAILED)
     try:
-        img = ImageGrab.grab()
+        img = _grab_image(Image, ImageGrab)
+    except CaptureUnavailable:
+        raise
     except Exception:
         # A grab failure while the desktop name is unreadable is
         # most often the secure desktop switching in.
@@ -396,6 +798,12 @@ class FrameBroker:
         self._target_period = STREAM_TARGET_PERIOD
         self._load_checked_mono = 0.0
         self._pc_busy = False
+        # 0.2.0 self-healing: how long capture has been failing,
+        # how many times we re-initialised it, when the phone last
+        # asked for a frame (watchdog must not restart an idle PC).
+        self._failing_since_mono = 0.0
+        self._reinit_count = 0
+        self._last_reinit_mono = 0.0
 
     # -- lifecycle ---------------------------------------------------
     def start(self) -> None:
@@ -502,7 +910,8 @@ class FrameBroker:
                     "state": self._state,
                     "consecutive_failures": self._consecutive_failures,
                     "capture_ms": round(self._capture_ms_ema),
-                    "target_fps": round(1.0 / self._target_period, 1)}
+                    "target_fps": round(1.0 / self._target_period, 1),
+                    "reinits": self._reinit_count}
 
     def health(self) -> dict:
         """Capture state for /api/health. Reads broker fields only —
@@ -520,6 +929,16 @@ class FrameBroker:
                 "capture_ms": round(self._capture_ms_ema),
                 "target_fps": round(1.0 / self._target_period, 1),
                 "pc_busy": self._pc_busy or self._state == CAPTURE_BUSY,
+                "failing_for_ms": (
+                    int((now - self._failing_since_mono) * 1000)
+                    if self._failing_since_mono else 0),
+                "last_success_age_ms": (
+                    int((now - self._last_success_mono) * 1000)
+                    if self._last_success_mono else None),
+                "demand_age_ms": (
+                    int((now - self._last_demand_mono) * 1000)
+                    if self._last_demand_mono else None),
+                "reinits": self._reinit_count,
             }
 
     def _set_state_locked(self, state: str) -> None:
@@ -595,6 +1014,27 @@ class FrameBroker:
                 if failure is not None:
                     self._capture_errors += 1
                     self._consecutive_failures += 1
+                    if not self._failing_since_mono:
+                        self._failing_since_mono = now
+                    # Capture re-init (0.2.0): after display/UAC/
+                    # installer changes the grab path can stay dead
+                    # on stale state. Periodically drop every cached
+                    # reference (thumbnail, width, profile) so the
+                    # next attempt is a completely fresh capture;
+                    # _grab_image itself tries fresh GDI handles.
+                    if (self._consecutive_failures in (5, 15, 30, 60)
+                            or (self._consecutive_failures > 60
+                                and now - self._last_reinit_mono > 30)):
+                        self._reinit_count += 1
+                        self._last_reinit_mono = now
+                        self._thumb = None
+                        self._last_req_width = 0
+                        self._profile_idx = 0
+                        log_event(
+                            "capture_reinit",
+                            f"#{self._reinit_count} after "
+                            f"{self._consecutive_failures} failures "
+                            f"({failure})")
                     self._set_state_locked(failure)
                     self._cond.notify_all()
                     # UAC: poll briskly so the picture resumes the
@@ -606,6 +1046,13 @@ class FrameBroker:
                 else:
                     jpeg, w, h, thumb = result
                     self._thumb = thumb
+                    if self._failing_since_mono:
+                        log_event(
+                            "capture_recovered",
+                            f"after {now - self._failing_since_mono:.0f}s "
+                            f"({self._consecutive_failures} failures, "
+                            f"{self._reinit_count} reinits)")
+                        self._failing_since_mono = 0.0
                     self._consecutive_failures = 0
                     self._last_success_mono = now
                     capture_ms = elapsed * 1000
@@ -701,6 +1148,9 @@ class RemoteServer:
         self.port = port
         self.pairing = PairingManager()
         self.injector = InputInjector()
+        self.input_worker = InputWorker(self.injector)
+        self.lan_ip_current = lan_ip()
+        self.hostname = socket.gethostname()
         self.tracker = ft.TransferTracker()
         self.outgoing = ft.OutgoingQueue()
         self.broker = FrameBroker(capture_fn=capture_fn)
@@ -711,6 +1161,15 @@ class RemoteServer:
         self._cache_lock = threading.Lock()
         self.stop_requested = False
         self._last_client_mono: dict = {}
+
+    def identity(self) -> dict:
+        """Who this PC is, for phone rediscovery after an IP change.
+        pc_id is a stable random id (not a secret); the phone matches
+        it before presenting its pairing token, so the token is only
+        ever sent to its own PC."""
+        return {"server": "wincare", "version": __version__,
+                "pc_id": pc_id(), "hostname": self.hostname,
+                "lan_ip": self.lan_ip_current, "port": self.port}
 
     def _cached(self, key, ttl, fn):
         """Short-TTL cache so status/apps polls (cpu_percent blocks
@@ -827,10 +1286,18 @@ class RemoteServer:
                         "pid": os.getpid(), "port": outer.port,
                         "uptime_s": int(time.monotonic() - outer._started_mono),
                         "capture": outer.broker.health(),
+                        "input": outer.input_worker.health(),
+                        "identity": outer.identity(),
                         "transfers": outer.tracker.snapshot(),
                         "pending": outer.outgoing.all_pending(),
                         "log": recent_events(30),
                     })
+                if url.path == "/api/identity":
+                    # Unauthenticated by design (LAN only): lets the
+                    # paired phone find its PC after an IP change
+                    # WITHOUT spraying its pairing token at every
+                    # address on the subnet. Contains no secret.
+                    return self._send(200, outer.identity())
                 _dev, err = self._auth()
                 if err is not None:
                     return self._send(err[0], err[1])
@@ -894,6 +1361,10 @@ class RemoteServer:
                         "uptime_s": int(time.monotonic()
                                         - outer._started_mono),
                         "capture": outer.broker.health(),
+                        "input": outer.input_worker.health(),
+                        "pc_id": pc_id(),
+                        "hostname": outer.hostname,
+                        "lan_ip": outer.lan_ip_current,
                     })
                 if url.path == "/api/connlog":
                     return self._send(200, {"events": recent_events(50),
@@ -902,7 +1373,9 @@ class RemoteServer:
                     info = outer._cached("status", 2.0, system_info)
                     uptime = int(time.time() - psutil.boot_time()) if psutil else 0
                     return self._send(200, {
-                        "host": socket.gethostname(),
+                        "host": outer.hostname,
+                        "pc_id": pc_id(),
+                        "lan_ip": outer.lan_ip_current,
                         "battery": info.get("battery_percent"),
                         "plugged": info.get("plugged"),
                         "ram_used": int(info.get("ram_used_percent") or 0),
@@ -1005,32 +1478,56 @@ class RemoteServer:
                         return self._send(403, {"error": "invalid or expired code"})
                     log_event("pair_success",
                               str(data.get("device_name", "phone"))[:60])
+                    result = {**result, "pc_id": pc_id(),
+                              "hostname": outer.hostname,
+                              "lan_ip": outer.lan_ip_current}
                     return self._send(200, result)
                 _dev, err = self._auth()
                 if err is not None:
                     return self._send(err[0], err[1])
                 inj = outer.injector
+                worker = outer.input_worker
+
+                def run_input(fn, timeout=3.0):
+                    return worker.submit(fn, timeout=timeout)
+
                 try:
-                    if url.path == "/api/click":
+                    if url.path == "/api/input-test":
+                        # Phone "Test touch": move PC cursor + back,
+                        # report moved/blocked with the real reason.
+                        result = run_input(inj.self_test, timeout=5)
+                        log_event(
+                            "input_test",
+                            f"ok={result.get('ok')} "
+                            f"reason={result.get('reason') or '-'} "
+                            f"fg={result.get('foreground', {}).get('process') or '-'}")
+                        return self._send(200, result)
+                    elif url.path == "/api/click":
                         x, y = data.get("x"), data.get("y")
-                        inj.click(None if x is None else float(x),
-                                  None if y is None else float(y),
-                                  "right" if data.get("button") == "right" else "left",
-                                  bool(data.get("double")))
+                        run_input(lambda: inj.click(
+                            None if x is None else float(x),
+                            None if y is None else float(y),
+                            "right" if data.get("button") == "right" else "left",
+                            bool(data.get("double"))))
                     elif url.path == "/api/move":
-                        inj.move_by(float(data.get("dx", 0)), float(data.get("dy", 0)))
+                        run_input(lambda: inj.move_by(
+                            float(data.get("dx", 0)), float(data.get("dy", 0))))
                     elif url.path == "/api/moveto":
-                        inj.move_to(float(data.get("x", 0)), float(data.get("y", 0)))
+                        run_input(lambda: inj.move_to(
+                            float(data.get("x", 0)), float(data.get("y", 0))))
                     elif url.path == "/api/mouse":
-                        inj.mouse_button("down" if data.get("action") == "down" else "up",
-                                         "right" if data.get("button") == "right" else "left")
+                        run_input(lambda: inj.mouse_button(
+                            "down" if data.get("action") == "down" else "up",
+                            "right" if data.get("button") == "right" else "left"))
                     elif url.path == "/api/scroll":
                         n = max(1, min(10, int(data.get("n", 3))))
-                        inj.scroll(120 * n * (1 if int(data.get("d", 1)) > 0 else -1))
+                        delta = 120 * n * (1 if int(data.get("d", 1)) > 0 else -1)
+                        run_input(lambda: inj.scroll(delta))
                     elif url.path == "/api/key":
-                        inj.press(str(data.get("key", "")))
+                        run_input(lambda: inj.press(str(data.get("key", ""))))
                     elif url.path == "/api/type":
-                        inj.type_text(str(data.get("text", "")))
+                        text = str(data.get("text", ""))
+                        run_input(lambda: inj.type_text(text), timeout=8)
                     elif url.path == "/api/power":
                         if not power_action(str(data.get("action", ""))):
                             return self._send(400, {"error": "bad action"})
@@ -1045,6 +1542,17 @@ class RemoteServer:
                             return self._send(400, {"error": "cannot close"})
                     else:
                         return self._send(404, {"error": "not found"})
+                except InputBlocked as exc:
+                    # Tap reached the PC but Windows blocked it
+                    # (elevated foreground app / secure desktop).
+                    # Tell the phone exactly that, in a form it can
+                    # show in Bengali — never a silent ok.
+                    return self._send(503, {
+                        "error": "input_blocked",
+                        "reason": exc.reason,
+                        "detail": exc.detail,
+                        "foreground": exc.foreground,
+                    })
                 except (TypeError, ValueError):
                     return self._send(400, {"error": "bad request"})
                 return self._send(200, {"ok": True})
@@ -1125,6 +1633,25 @@ class RemoteServer:
         self._started_mono = time.monotonic()
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
+        # IP-change monitor (0.2.0): the socket binds 0.0.0.0, so a
+        # LAN IP change (installer/network reset) needs no rebind —
+        # but it must be logged + published so the phone's
+        # rediscovery and the GUI address stay truthful.
+        threading.Thread(target=self._monitor_ip, daemon=True,
+                         name="wincare-ip-monitor").start()
+
+    def _monitor_ip(self) -> None:
+        while self._httpd is not None and not self.stop_requested:
+            time.sleep(5)
+            try:
+                current = lan_ip()
+            except Exception:
+                continue
+            if current != self.lan_ip_current:
+                log_event("ip_changed",
+                          f"{self.lan_ip_current} -> {current} "
+                          "(phone will rediscover this PC)")
+                self.lan_ip_current = current
 
     def stop(self) -> None:
         self.broker.stop()

@@ -1,4 +1,5 @@
-"""Mobile Control as a separate lightweight background process (0.1.9).
+"""Mobile Control as a separate lightweight background process (0.1.9;
+self-healing watchdog since 0.2.0).
 
 Why: the remote server used to live inside the WinCare GUI process.
 Installing an app on the PC (installer closing apps, GUI freeze under
@@ -20,7 +21,7 @@ State lives in the data dir (survives updates):
   control.token      random local-only token; GUI<->server control API
                      is accepted ONLY from 127.0.0.1 with this token.
 Pairing (devices.json) and settings are untouched — same pairing,
-protocol compatible with the 0.1.8 phone.
+protocol compatible with the 0.1.8+ phone.
 """
 from __future__ import annotations
 
@@ -320,6 +321,60 @@ def server_healthy(port: int) -> bool:
     return status == 200 and bool(data.get("ok"))
 
 
+def control_status(port: int) -> dict | None:
+    """Full control status (capture/input health) or None."""
+    status, data = control_request(port, "GET", "/api/control/status",
+                                   timeout=1.5)
+    return data if status == 200 and data.get("ok") else None
+
+
+# Watchdog self-healing thresholds (0.2.0). User real test: during a
+# Windows app install the screen auto-paused and afterwards the
+# remote never worked again — capture stayed dead inside a server
+# process that still answered health, so the old watchdog (restart
+# only when unresponsive) never acted.
+CAPTURE_STALE_RESTART_MS = 20_000   # capture failing this long -> restart
+HEALTH_UNRESPONSIVE_RESTART_S = 10.0  # alive but silent this long -> restart
+RESTART_BACKOFF_MAX_S = 120.0
+
+
+def watchdog_decision(status: dict | None, pid_is_alive: bool,
+                      unresponsive_for_s: float = 0.0) -> tuple[str, str]:
+    """Pure watchdog decision: (action, reason).
+
+    action: ok | wait | spawn | restart.
+    - No status + no process: spawn.
+    - No status + process alive: wait through install saturation,
+      restart only after HEALTH_UNRESPONSIVE_RESTART_S of silence
+      (killing a merely-busy server mid-install made things worse).
+    - Status ok but capture failing/stale >20 s WHILE the phone is
+      actually watching (recent demand): restart — this is the
+      "paused during install, dead afterwards" case. Secure desktop
+      (UAC prompt waiting for the user) is NOT restarted: it is a
+      correct pause, and restarting cannot approve the prompt.
+    - Capture succeeding (even slow/pc_busy, even unchanged screen):
+      ok — frame age alone never restarts a healthy capture.
+    """
+    if status is None:
+        if not pid_is_alive:
+            return "spawn", "server process not running"
+        if unresponsive_for_s >= HEALTH_UNRESPONSIVE_RESTART_S:
+            return ("restart",
+                    f"health unresponsive {unresponsive_for_s:.0f}s")
+        return "wait", f"server silent {unresponsive_for_s:.0f}s (grace)"
+    capture = status.get("capture") or {}
+    state = capture.get("state")
+    failing_ms = capture.get("failing_for_ms") or 0
+    demand_age = capture.get("demand_age_ms")
+    watching = demand_age is not None and demand_age < 15_000
+    if (watching and state not in ("ok", "pc_busy", "secure_desktop")
+            and failing_ms >= CAPTURE_STALE_RESTART_MS):
+        return ("restart",
+                f"capture {state} failing {failing_ms // 1000}s "
+                "while phone watching")
+    return "ok", ""
+
+
 # ------------------------------------------------------------ server role
 def run_server() -> int:
     _below_normal_priority()
@@ -337,17 +392,25 @@ def run_server() -> int:
     except OSError as exc:
         log_event("server_start_failed", f"port {port}: {exc}")
         return 1
+    from .remote_server import lan_ip
+    from .storage import pc_id
+    import socket as _socket
     write_state(server_pid=os.getpid(), server_started_at=int(time.time()),
-                port=port, version=__version__)
+                port=port, version=__version__, lan_ip=lan_ip(),
+                hostname=_socket.gethostname(), pc_id=pc_id())
     log_event("server_started",
               f"background process pid {os.getpid()} port {port} v{__version__}")
     try:
+        last_ip = server.lan_ip_current
         while True:
             time.sleep(0.5)
             if not read_state().get("desired_on"):
                 break
             if server.stop_requested:
                 break
+            if server.lan_ip_current != last_ip:
+                last_ip = server.lan_ip_current
+                write_state(lan_ip=last_ip)
     except KeyboardInterrupt:
         pass
     finally:
@@ -373,6 +436,9 @@ def run_watchdog() -> int:
     write_state(watchdog_pid=os.getpid(), watchdog_seen_at=time.time())
     log_event("watchdog_started", f"pid {os.getpid()}")
     backoff = 1.0
+    restart_backoff = 5.0
+    restart_cooldown_until = 0.0
+    unresponsive_since = 0.0
     last_seen_write = 0.0
     try:
         while True:
@@ -383,33 +449,61 @@ def run_watchdog() -> int:
             if not state.get("desired_on"):
                 break
             port = int(state.get("port") or 8765)
-            if server_healthy(port):
+            status = control_status(port)
+            now = time.monotonic()
+            if status is not None:
+                unresponsive_since = 0.0
+            elif not unresponsive_since:
+                unresponsive_since = now
+            unresponsive_for = (now - unresponsive_since
+                                if unresponsive_since else 0.0)
+            action, reason = watchdog_decision(
+                status, pid_alive(state.get("server_pid")),
+                unresponsive_for)
+            if action == "ok":
                 backoff = 1.0
+                restart_backoff = 5.0
                 time.sleep(1.0)
                 continue
-            if pid_alive(state.get("server_pid")):
-                # Process exists but not answering yet (starting, or PC
-                # saturated by an install): give it time, don't pile up
-                # duplicate servers fighting for the port.
+            if action == "wait":
+                # Alive but silent (install saturation): grace
+                # period, do not kill a busy server.
                 time.sleep(1.0)
-                if server_healthy(port):
-                    continue
-                # Still silent: it may be wedged. Restart it.
-                log_event("server_unresponsive",
-                          f"pid {state.get('server_pid')} not answering; restarting")
+                continue
+            if now < restart_cooldown_until:
+                # Just restarted and it is failing the same way:
+                # wait out the backoff instead of restart-looping
+                # against a saturated PC. Still logged once below.
+                time.sleep(1.0)
+                continue
+            if action == "restart":
+                log_event("server_restart",
+                          f"watchdog restarting server: {reason}")
                 _kill_pid(state.get("server_pid"))
                 time.sleep(1.0)
+                unresponsive_since = 0.0
             pid = _spawn_detached("--remote-server")
             write_state(server_pid=pid)
-            log_event("server_spawned", f"watchdog started server pid {pid}")
+            log_event("server_spawned",
+                      f"watchdog started server pid {pid} ({reason})")
             # Wait for it to answer before judging again.
+            answered = False
             for _ in range(40):
                 time.sleep(0.25)
                 if server_healthy(port):
+                    answered = True
                     backoff = 1.0
                     break
+            if answered:
+                # If capture is STILL dead after this restart, the
+                # decision above will ask again — cooldown with
+                # doubling backoff (max 120 s) prevents a loop.
+                restart_cooldown_until = time.monotonic() + restart_backoff
+                restart_backoff = min(RESTART_BACKOFF_MAX_S,
+                                      restart_backoff * 2)
             else:
                 log_event("server_restart_backoff", f"retry in {backoff:.0f}s")
+                restart_cooldown_until = time.monotonic() + backoff
                 time.sleep(backoff)
                 backoff = min(30.0, backoff * 2)
     finally:
@@ -530,6 +624,13 @@ class RemoteController:
 
     def connection_log(self, limit: int = 30) -> list[dict]:
         return recent_events(limit)
+
+    def connection_log_text(self, limit: int = 100) -> str:
+        from .connlog import format_events_text
+        from .remote_server import lan_ip
+        header = (f"WinCare Pro {__version__} connection log — "
+                  f"{lan_ip()}:{self.port}")
+        return format_events_text(recent_events(limit), header)
 
 
 class _RemoteTracker:

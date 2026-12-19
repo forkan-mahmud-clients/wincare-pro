@@ -1735,6 +1735,10 @@ class MainWindow(QMainWindow):
         refresh_log_btn.setProperty("class", "ghost")
         refresh_log_btn.clicked.connect(self.refresh_conn_log)
         log_card.layout().addWidget(refresh_log_btn)
+        copy_log_btn = QPushButton("📋 Copy log (send this if it disconnects)")
+        copy_log_btn.setProperty("class", "ghost")
+        copy_log_btn.clicked.connect(self.copy_conn_log)
+        log_card.layout().addWidget(copy_log_btn)
         lay.addWidget(log_card)
         lay.addStretch(1)
         # Live transfer progress (polled; transfer itself is never slowed).
@@ -1862,6 +1866,18 @@ class MainWindow(QMainWindow):
         for row in self.server.connection_log(30):
             self.conn_log_list.addItem(
                 f"{row.get('time','')}  {row.get('event','')}  {row.get('detail','')}")
+
+    def copy_conn_log(self):
+        # One tap -> whole install-period log on the clipboard, so
+        # the user can paste/send it instead of screenshotting.
+        try:
+            text = self.server.connection_log_text(100)
+        except Exception:
+            from .connlog import format_events_text, recent_events
+            text = format_events_text(recent_events(100),
+                                      "WinCare Pro connection log")
+        QApplication.clipboard().setText(text)
+        self.pair_label.setText("Connection log copied — paste it anywhere to send.")
 
     def refresh_mobile(self):
         self.refresh_conn_log()

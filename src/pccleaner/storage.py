@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 import time
+import uuid
 from pathlib import Path
 
 SCHEMA_VERSION = 2
@@ -124,3 +125,26 @@ def recent_activity(limit: int = 8) -> list[str]:
         return []
     lines = path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
     return lines[-limit:][::-1]
+
+
+def pc_id() -> str:
+    """Stable random identity for THIS PC (0.2.0 rediscovery).
+
+    Not a secret and not a credential: it only lets the paired phone
+    recognise its own PC when the LAN IP changes (installer/network
+    reset), before presenting its pairing token. Stored in the data
+    dir so it survives updates/reinstalls of the app itself.
+    """
+    ensure_data_dir()
+    path = data_dir() / "pc-id.txt"
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+        if len(value) >= 16:
+            return value
+    except OSError:
+        pass
+    value = uuid.uuid4().hex
+    tmp = path.with_name(f"pc-id.{os.getpid()}.tmp")
+    tmp.write_text(value, encoding="utf-8")
+    os.replace(tmp, path)
+    return value

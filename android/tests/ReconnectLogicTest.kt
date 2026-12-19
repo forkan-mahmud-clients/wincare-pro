@@ -48,13 +48,14 @@ fun main() {
     check(!ReconnectLogic.isRevoked(401, """{"error":"pairing required"}""")) {
         "isRevoked false for generic" }; passed++
 
-    // Backoff: 1,2,4,8,15,15... seconds, never zero, never huge.
+    // Backoff (0.2.0): 1,2,4,5,5... seconds, capped at 5s, retries
+    // forever — a PC installing/rebooting is rejoined by itself.
     expect(ReconnectLogic.backoffMs(0), 1_000L, "backoff 0")
     expect(ReconnectLogic.backoffMs(1), 2_000L, "backoff 1")
     expect(ReconnectLogic.backoffMs(2), 4_000L, "backoff 2")
-    expect(ReconnectLogic.backoffMs(3), 8_000L, "backoff 3")
-    expect(ReconnectLogic.backoffMs(4), 15_000L, "backoff capped")
-    expect(ReconnectLogic.backoffMs(50), 15_000L, "backoff stays capped")
+    expect(ReconnectLogic.backoffMs(3), 5_000L, "backoff capped 5s")
+    expect(ReconnectLogic.backoffMs(4), 5_000L, "backoff stays capped")
+    expect(ReconnectLogic.backoffMs(50), 5_000L, "backoff forever capped")
     expect(ReconnectLogic.backoffMs(-3), 1_000L, "backoff negative safe")
 
     println("ReconnectLogicTest: $passed passed")

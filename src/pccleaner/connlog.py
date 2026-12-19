@@ -1,4 +1,4 @@
-"""Connection event log (0.1.9): why did the phone disconnect?
+"""Connection event log (0.1.9, copyable since 0.2.0): why did the phone disconnect?
 
 Append-only JSONL in the data dir (connection.log), capped. Written by
 the background server process, the watchdog and the GUI; read by the PC
@@ -65,3 +65,21 @@ def recent_events(limit: int = 50) -> list[dict]:
         except ValueError:
             continue
     return out[::-1]  # newest first
+
+
+def format_events_text(events: list[dict], header: str = "") -> str:
+    """Plain-text log for the Copy-log buttons (PC + phone).
+
+    The user can paste/send this instead of screenshotting a list;
+    install-period events (capture state, watchdog restarts, input
+    errors, IP changes) are all in here with timestamps.
+    """
+    lines = []
+    if header:
+        lines.append(header)
+    # recent_events() is newest-first; a copied log reads oldest-first.
+    for row in reversed(events):
+        lines.append(
+            f"{row.get('time','')}  {row.get('event','')}  "
+            f"{row.get('detail','')}".rstrip())
+    return "\n".join(lines) if lines else (header or "Connection log is empty.")

@@ -29,12 +29,16 @@ object ReconnectLogic {
         decide(httpCode, responseBody) == Decision.PAIR_AGAIN
 
     /**
-     * Reconnect backoff: 1s, 2s, 4s, 8s, then capped at 15s.
+     * Reconnect backoff: 1s, 2s, 4s, then capped at 5s (0.2.0).
+     * The phone retries FOREVER while the control screen is open —
+     * a PC rebooting/installing for minutes must be rejoined by
+     * itself, never silently given up on. Cap is short so recovery
+     * feels instant when the PC comes back.
      * [attempt] is the consecutive-failure count (0 = first failure).
      */
     fun backoffMs(attempt: Int): Long {
         if (attempt <= 0) return 1_000L
-        val shifted = 1_000L shl minOf(attempt, 4)   // 2s..16s
-        return minOf(shifted, 15_000L)
+        val shifted = 1_000L shl minOf(attempt, 3)   // 2s, 4s, 8s
+        return minOf(shifted, 5_000L)
     }
 }

@@ -190,7 +190,7 @@ class BackgroundServerTest(unittest.TestCase):
             capture_output=True, text=True, timeout=30,
             cwd=self.tmp, env=env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("0.1.", proc.stdout)
+        self.assertRegex(proc.stdout.strip(), r"^\d+\.\d+\.\d+$")
 
     def test_spawn_command_and_env(self):
         cmd = self.sp._self_command("--remote-server")
