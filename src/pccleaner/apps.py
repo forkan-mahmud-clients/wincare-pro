@@ -24,6 +24,8 @@ class InstalledApp:
     size_mb: float | None = None
     install_location: str = ""
     uninstall_command: str = ""
+    quiet_uninstall_command: str = ""
+    registry_key: str = ""  # e.g. HKLM\SOFTWARE\...\Uninstall\{GUID}
     last_used_estimate: str | None = None  # ISO date; an estimate, never fact
     days_unused_estimate: int | None = None
 
@@ -72,6 +74,8 @@ def parse_installed_apps(records: list[dict], now: datetime | None = None) -> li
                 size_mb=round(size_kb / 1024, 1) if isinstance(size_kb, (int, float)) and size_kb else None,
                 install_location=(r.get("InstallLocation") or "").strip(),
                 uninstall_command=(r.get("UninstallString") or "").strip(),
+                quiet_uninstall_command=(r.get("QuietUninstallString") or "").strip(),
+                registry_key=(r.get("RegistryKey") or "").strip(),
                 last_used_estimate=str(last) if last else None,
                 days_unused_estimate=days,
             )

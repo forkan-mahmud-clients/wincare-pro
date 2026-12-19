@@ -151,6 +151,8 @@ def installed_apps() -> list[InstalledApp]:
         (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
         (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
     ]
+    hive_names = {winreg.HKEY_LOCAL_MACHINE: "HKLM",
+                  winreg.HKEY_CURRENT_USER: "HKCU"}
     for hive, subkey in keys:
         try:
             with winreg.OpenKey(hive, subkey) as key:
@@ -162,7 +164,8 @@ def installed_apps() -> list[InstalledApp]:
                             record = {}
                             for field in ("DisplayName", "Publisher", "DisplayVersion",
                                           "EstimatedSize", "InstallLocation",
-                                          "UninstallString", "SystemComponent",
+                                          "UninstallString", "QuietUninstallString",
+                                          "SystemComponent",
                                           "DisplayIcon"):
                                 try:
                                     record[field] = winreg.QueryValueEx(sub, field)[0]
@@ -180,6 +183,8 @@ def installed_apps() -> list[InstalledApp]:
                                             ts, timezone.utc).isoformat()
                                 except OSError:
                                     pass  # inaccessible exe: no estimate, keep app
+                            record["RegistryKey"] = (
+                                f"{hive_names[hive]}\\{subkey}\\{name}")
                             records.append(record)
                     except OSError:
                         continue
@@ -189,6 +194,8 @@ def installed_apps() -> list[InstalledApp]:
 
 
 def launch_uninstall(app: InstalledApp) -> bool:
+    """Legacy fire-and-forget; GUI uses uninstall.run_uninstall (0.2.6)
+    which waits and reports the real exit code/reason."""
     if not IS_WINDOWS or not app.uninstall_command:
         return False
     try:
@@ -196,6 +203,72 @@ def launch_uninstall(app: InstalledApp) -> bool:
         return True
     except OSError:
         return False
+
+
+def running_pieces(app: InstalledApp):
+    """This app's running processes + related services (0.2.6)."""
+    from .uninstall import match_running
+    processes, services = [], []
+    if psutil:
+        for proc in psutil.process_iter(["pid", "name", "exe"]):
+            try:
+                processes.append({"pid": proc.info["pid"],
+                                  "name": proc.info["name"] or "",
+                                  "exe": proc.info["exe"] or ""})
+            except Exception:
+                continue
+        if IS_WINDOWS and hasattr(psutil, "win_service_iter"):
+            try:
+                for svc in psutil.win_service_iter():
+                    try:
+                        info = svc.as_dict()
+                        if (info.get("status") or "") == "running":
+                            services.append({"name": info.get("name") or "",
+                                             "display": info.get("display_name") or "",
+                                             "binpath": info.get("binpath") or "",
+                                             "pid": info.get("pid")})
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+    return match_running(app, processes, services)
+
+
+def stop_running_pieces(pieces) -> dict:
+    """Stop the app's services first, then terminate its processes.
+    Only pieces matched to this app; protected ones never reach here."""
+    stopped, failed = [], []
+    for piece in pieces:
+        if piece.kind == "service" and piece.service_name:
+            try:
+                r = subprocess.run(["sc.exe", "stop", piece.service_name],
+                                   capture_output=True, text=True, timeout=60)
+                (stopped if r.returncode in (0, 1062) else failed).append(piece.name)
+            except (OSError, subprocess.TimeoutExpired):
+                failed.append(piece.name)
+    if psutil:
+        procs = []
+        for piece in pieces:
+            if piece.kind == "process" and piece.pid:
+                try:
+                    procs.append(psutil.Process(piece.pid))
+                except Exception:
+                    pass
+        for proc in procs:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        gone, alive = psutil.wait_procs(procs, timeout=5)
+        for proc in alive:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        gone2, alive2 = psutil.wait_procs(alive, timeout=3)
+        stopped += [p.name() for p in gone + gone2]
+        failed += [p.name() for p in alive2]
+    return {"stopped": stopped, "failed": failed}
 
 
 # ------------------------------------------------------------------ startup
@@ -313,3 +386,107 @@ def restart_as_admin() -> bool:
         return int(rc) > 32
     except Exception:
         return False
+
+
+def startup_registry_entries() -> list[dict]:
+    """Run-key startup entries (for force-uninstall matching)."""
+    if not IS_WINDOWS:
+        return []
+    import winreg
+    out = []
+    for hive, hive_name, subkey in (
+            (winreg.HKEY_CURRENT_USER, "HKCU",
+             r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            (winreg.HKEY_LOCAL_MACHINE, "HKLM",
+             r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            (winreg.HKEY_LOCAL_MACHINE, "HKLM",
+             r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run")):
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                for i in range(winreg.QueryInfoKey(key)[1]):
+                    try:
+                        name, value, _ = winreg.EnumValue(key, i)
+                        out.append({"hive": hive_name, "key": subkey,
+                                    "name": name, "value": str(value)})
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return out
+
+
+def _delete_registry_key(full_key: str) -> bool:
+    """Delete HKLM\\...\\Uninstall\\{GUID} recursively (winreg)."""
+    if not IS_WINDOWS:
+        return False
+    import winreg
+    hive_name, _, subkey = full_key.partition("\\")
+    hive = {"HKLM": winreg.HKEY_LOCAL_MACHINE,
+            "HKCU": winreg.HKEY_CURRENT_USER}.get(hive_name)
+    if hive is None or "\\uninstall\\" not in ("\\" + subkey.lower()):
+        return False  # only ever an Uninstall entry, nothing else
+    def _del(key_path):
+        try:
+            with winreg.OpenKey(hive, key_path, 0,
+                                winreg.KEY_ALL_ACCESS) as key:
+                while True:
+                    try:
+                        child = winreg.EnumKey(key, 0)
+                    except OSError:
+                        break
+                    _del(key_path + "\\" + child)
+            winreg.DeleteKey(hive, key_path)
+            return True
+        except OSError:
+            return False
+    return _del(subkey)
+
+
+def _delete_startup_value(entry: dict) -> bool:
+    if not IS_WINDOWS:
+        return False
+    import winreg
+    hive = {"HKLM": winreg.HKEY_LOCAL_MACHINE,
+            "HKCU": winreg.HKEY_CURRENT_USER}.get(entry.get("hive", ""))
+    if hive is None or not entry.get("key", "").lower().endswith("\\run"):
+        return False
+    try:
+        with winreg.OpenKey(hive, entry["key"], 0,
+                            winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, entry["name"])
+        return True
+    except OSError:
+        return False
+
+
+def execute_force_uninstall(app, plan, quarantine_fn, backup_fn) -> dict:
+    """Stop pieces -> quarantine folder files -> backup+delete registry.
+    quarantine_fn(folders)->dict, backup_fn(plan)->path injected by GUI
+    (keeps this testable and the backup in WinCare's data dir)."""
+    result = {"stopped": [], "stop_failed": [], "quarantined": 0,
+              "quarantine_skipped": 0, "registry_deleted": [],
+              "registry_failed": [], "startup_deleted": [],
+              "backup": ""}
+    if plan.stop_pieces:
+        stopped = stop_running_pieces(plan.stop_pieces)
+        result["stopped"] = stopped["stopped"]
+        result["stop_failed"] = stopped["failed"]
+    if plan.quarantine_folders:
+        q = quarantine_fn(plan.quarantine_folders)
+        result["quarantined"] = q.get("moved", 0)
+        result["quarantine_skipped"] = q.get("skipped", 0)
+        result["needs_admin"] = q.get("needs_admin", False)
+    try:
+        result["backup"] = backup_fn(plan) or ""
+    except Exception:
+        result["backup"] = ""
+    for key in plan.registry_keys:
+        ok = _delete_registry_key(key)
+        result["registry_deleted" if ok else "registry_failed"].append(key)
+    for entry in plan.startup_entries:
+        if _delete_startup_value(entry):
+            result["startup_deleted"].append(entry["name"])
+        else:
+            result["registry_failed"].append(
+                f"{entry['hive']}\\{entry['key']} :: {entry['name']}")
+    return result

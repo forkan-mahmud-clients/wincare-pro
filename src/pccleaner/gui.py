@@ -48,8 +48,11 @@ from .startup import BADGES, ESSENTIAL, RECOMMENDED, SAFE, UNKNOWN, safe_to_disa
 from .storage import load_settings, log_activity, recent_activity, save_settings
 from .windows_api import (
     IS_WINDOWS, close_process, drives, installed_apps, is_admin,
-    launch_uninstall, refresh_memory, restart_as_admin, set_startup_enabled,
-    startup_items, system_info, top_processes,
+    execute_force_uninstall, launch_uninstall, refresh_memory,
+    restart_as_admin, running_pieces, set_startup_enabled,
+    startup_items, startup_registry_entries, stop_running_pieces,
+    system_info,
+    top_processes,
 )
 
 # Plain-words explanation per cleaner category: what happens if cleaned.
@@ -1251,16 +1254,199 @@ class MainWindow(QMainWindow):
             self.app_table.setCellWidget(i, 5, centered(btn))
             self.app_table.setRowHeight(i, 42)
 
-    def _uninstall(self, app):
-        if QMessageBox.question(self, "Uninstall",
-                                f"Run the uninstaller for {app.name}?") != QMessageBox.Yes:
+    # ---- uninstall (0.2.6): real reason, close-app retry, admin retry,
+    # broken-uninstaller leftover cleanup. Ads in a failure popup come
+    # from the app's own uninstaller; WinCare itself has no ads, and the
+    # silent command forms below usually skip those screens entirely.
+    def _uninstall(self, app, prefer_silent=True, elevated=False):
+        if QMessageBox.question(
+                self, "Uninstall",
+                f"{app.name} uninstall করবেন?\n"
+                "App-এর নিজের uninstaller চলবে; WinCare-এ কোনো ad নেই।"
+                ) != QMessageBox.Yes:
             return
-        if launch_uninstall(app):
-            log_activity(f"Started uninstaller: {app.name}")
-            QMessageBox.information(self, "WinCare Pro",
-                                    "Uninstaller started. Refresh the list when it finishes.")
-        else:
-            QMessageBox.warning(self, "WinCare Pro", "Could not start the uninstaller.")
+        self._uninstall_check_running(app, prefer_silent, elevated)
+
+    def _uninstall_check_running(self, app, prefer_silent, elevated):
+        def done(pieces):
+            if pieces:
+                names = "\n".join(
+                    f"• {x.name}" + (" (service)" if x.kind == "service" else "")
+                    for x in pieces[:10])
+                box = QMessageBox(self)
+                box.setWindowTitle("WinCare Pro")
+                box.setText(
+                    f"⚠ {app.name} এখনো চলছে:\n{names}\n\n"
+                    "চলমান থাকলে uninstall আটকে যায় (Windows Settings-এও)। "
+                    "বন্ধ করে uninstall করব? খোলা কাজ save করে নিন।")
+                close_btn = box.addButton("বন্ধ করে uninstall করুন",
+                                          QMessageBox.AcceptRole)
+                anyway_btn = box.addButton("এমনিতেই চেষ্টা করুন",
+                                           QMessageBox.ActionRole)
+                box.addButton("বাতিল", QMessageBox.RejectRole)
+                box.exec()
+                if box.clickedButton() is close_btn:
+                    self.run_async(lambda: stop_running_pieces(pieces),
+                                   lambda _r: self._uninstall_run(
+                                       app, prefer_silent, elevated))
+                    return
+                if box.clickedButton() is not anyway_btn:
+                    return
+            self._uninstall_run(app, prefer_silent, elevated)
+        self.run_async(lambda: running_pieces(app), done)
+
+    def _uninstall_run(self, app, prefer_silent, elevated):
+        from .uninstall import run_uninstall
+        self.app_summary.setText(f"⏳ {app.name} uninstall হচ্ছে… অপেক্ষা করুন")
+        def done(result):
+            log_activity(result.log_line)
+            self.refresh_apps()
+            if result.ok:
+                QMessageBox.information(self, "WinCare Pro", result.reason_bn)
+                return
+            self._uninstall_failed(app, result, prefer_silent, elevated)
+        self.run_async(lambda: run_uninstall(app, prefer_silent, elevated), done)
+
+    def _uninstall_failed(self, app, result, prefer_silent, elevated):
+        from .uninstall import leftover_paths
+        box = QMessageBox(self)
+        box.setWindowTitle("WinCare Pro")
+        box.setText(result.reason_bn +
+                    f"\n\n({app.name} · exit code: {result.exit_code})")
+        buttons = {}
+        if result.category in ("in_use", "failed", "timeout"):
+            buttons["close"] = box.addButton(
+                "App বন্ধ করে আবার চেষ্টা", QMessageBox.ActionRole)
+        if not elevated and not is_admin():
+            buttons["admin"] = box.addButton(
+                "🔐 Administrator হিসেবে আবার চেষ্টা", QMessageBox.ActionRole)
+        if prefer_silent and result.category not in (
+                "missing_uninstaller", "not_found", "cancelled"):
+            buttons["normal"] = box.addButton(
+                "সাধারণ uninstaller দিয়ে চেষ্টা", QMessageBox.ActionRole)
+        leftovers = leftover_paths(app) if result.category in (
+            "missing_uninstaller", "not_found", "failed") else []
+        if leftovers:
+            buttons["leftover"] = box.addButton(
+                "🧹 Leftover পরিষ্কার (quarantine)", QMessageBox.ActionRole)
+        if result.category != "cancelled":
+            buttons["force"] = box.addButton(
+                "🧨 Force Uninstall (শেষ উপায়)", QMessageBox.ActionRole)
+        box.addButton("বন্ধ করুন", QMessageBox.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is buttons.get("close"):
+            self._uninstall_check_running(app, prefer_silent, elevated)
+        elif clicked is buttons.get("admin"):
+            self._uninstall_run(app, prefer_silent, True)
+        elif clicked is buttons.get("normal"):
+            self._uninstall_run(app, False, elevated)
+        elif clicked is buttons.get("leftover"):
+            self._uninstall_leftover(app, leftovers)
+        elif clicked is buttons.get("force"):
+            self._force_uninstall(app)
+
+    def _uninstall_leftover(self, app, leftovers):
+        total_files = []
+        for root in leftovers:
+            for path in Path(root).rglob("*"):
+                try:
+                    if path.is_file() and not path.is_symlink():
+                        total_files.append(path)
+                except OSError:
+                    continue
+        if QMessageBox.question(
+                self, "Leftover পরিষ্কার",
+                f"{app.name}-এর folder:\n" + "\n".join(leftovers) +
+                f"\n\n{len(total_files)}টা file quarantine-এ যাবে "
+                "(permanent delete নয়, পরে restore করা যাবে)। করবেন?"
+                ) != QMessageBox.Yes:
+            return
+        def work():
+            items = [CleanItem(str(f), f.stat().st_size if f.exists() else 0,
+                               "app_leftover", f"Leftover: {app.name}")
+                     for f in total_files]
+            return quarantine_items(items, explicit_app_leftover=True)
+        def done(res):
+            log_activity(f"Leftover quarantine {app.name!r}: moved={res['moved']} "
+                         f"skipped={res['skipped']} needs_admin={res['needs_admin']}")
+            msg = (f"✅ {res['moved']}টা file quarantine-এ গেছে। "
+                   "PC Cleaner page থেকে restore করা যাবে।")
+            if res["skipped"]:
+                msg += (f"\n⚠ {res['skipped']}টা যায়নি"
+                        + (" — Administrator permission লাগবে। WinCare "
+                           "Administrator হিসেবে খুলে আবার করুন।"
+                           if res["needs_admin"] else "।"))
+            QMessageBox.information(self, "WinCare Pro", msg)
+            self.refresh_apps()
+        self.run_async(work, done)
+
+    def _force_uninstall(self, app):
+        from .uninstall import build_force_plan
+        def prepare():
+            return build_force_plan(app, running_pieces(app),
+                                    startup_registry_entries())
+        def done(plan):
+            if not plan.allowed:
+                QMessageBox.warning(self, "WinCare Pro", plan.block_reason_bn)
+                return
+            box = QMessageBox(self)
+            box.setWindowTitle("🧨 Force Uninstall")
+            box.setText(plan.confirm_text_bn())
+            yes = box.addButton("হ্যাঁ, Force Uninstall করুন",
+                                QMessageBox.AcceptRole)
+            box.addButton("বাতিল", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is not yes:
+                return
+            self.app_summary.setText(f"⏳ Force Uninstall: {app.name}…")
+            def quarantine_fn(folders):
+                items = []
+                for root in folders:
+                    for path in Path(root).rglob("*"):
+                        try:
+                            if path.is_file() and not path.is_symlink():
+                                items.append(CleanItem(
+                                    str(path), path.stat().st_size,
+                                    "force_uninstall",
+                                    f"Force uninstall: {app.name}"))
+                        except OSError:
+                            continue
+                return quarantine_items(items, explicit_app_leftover=True)
+            def backup_fn(plan_):
+                import json, time as _t
+                from .storage import data_dir, ensure_data_dir
+                ensure_data_dir()
+                dest = data_dir() / (
+                    "force-uninstall-backup-"
+                    + _t.strftime("%Y%m%d-%H%M%S") + ".json")
+                dest.write_text(json.dumps({
+                    "app": app.name, "registry_keys": plan_.registry_keys,
+                    "startup_entries": plan_.startup_entries,
+                    "quarantine_folders": plan_.quarantine_folders,
+                    "uninstall_command": app.uninstall_command,
+                }, indent=1), encoding="utf-8")
+                return str(dest)
+            def finished(res):
+                log_activity(f"Force uninstall {app.name!r}: {res}")
+                self.refresh_apps()
+                msg = (f"🧨 Force Uninstall শেষ: {app.name}\n"
+                       f"• বন্ধ: {len(res['stopped'])}টা\n"
+                       f"• Quarantine: {res['quarantined']}টা file "
+                       "(restore করা যাবে)\n"
+                       f"• Registry মুছেছে: {len(res['registry_deleted'])}টা, "
+                       f"startup: {len(res['startup_deleted'])}টা")
+                if res["registry_failed"] or res.get("needs_admin"):
+                    msg += ("\n⚠ কিছু অংশে Administrator permission লাগবে — "
+                            "WinCare Administrator হিসেবে খুলে আবার Force "
+                            "Uninstall করুন।")
+                if res["backup"]:
+                    msg += f"\n• Registry backup: {res['backup']}"
+                QMessageBox.information(self, "WinCare Pro", msg)
+            self.run_async(
+                lambda: execute_force_uninstall(app, plan, quarantine_fn,
+                                                backup_fn), finished)
+        self.run_async(prepare, done)
 
 
     # ------------------------------------------------------------ startup

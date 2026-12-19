@@ -121,6 +121,23 @@ downloads and uses all features free.
   a transfer so the file gets all the bandwidth. Real speed is bounded by
   Wi-Fi — 5 GHz is much faster than 2.4 GHz. PC→phone files queue for up
   to 24 h if the phone is away; only paired phones can send/receive.
+- **App Manager uninstall (0.2.6)** — WinCare has no ads; an ad-filled
+  failure popup is the app's own uninstaller. WinCare now prefers the
+  registered QuietUninstallString / known silent forms (MSI /qn, Inno
+  /VERYSILENT, NSIS /S) so those screens usually never appear, waits for
+  the uninstaller and reports the real exit code + reason in plain
+  Bengali (permission / app still running / cancelled / missing or
+  corrupt uninstaller), detects the app's running processes and related
+  services and offers close/stop + retry, offers Administrator retry
+  (one UAC prompt), and when the uninstaller is broken/missing offers
+  leftover-folder cleanup into quarantine (reversible, never permanent
+  delete). Every attempt is logged (app, command, exit code).
+  **Force Uninstall** (last resort, e.g. an app whose uninstaller and
+  Windows Settings/Control Panel both fail): a confirm dialog lists
+  exactly what will happen — stop the app's processes/services,
+  quarantine its folder, remove its uninstall + startup registry
+  entries (JSON backup first) — with a restore-point warning; Windows
+  system apps/folders, WinCare itself and personal folders are blocked.
 - **About** — same About page as The Hunter Pro.
 
 ## Updates never lose user data
@@ -146,9 +163,9 @@ python3 -m unittest discover -s tests -v
 ## Build
 - Windows: GitHub Actions `windows-latest` runs tests, builds the app with
   PyInstaller (PySide6 GUI), smoke-tests it, and compiles the Inno Setup
-  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.2.5.exe`.
+  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.2.6.exe`.
 - Android: `android/build.sh` (aapt2 → kotlinc → d8 → zipalign →
-  apksigner) → `WinCare Pro Mobile 0.2.5.apk`, release-signed with the
+  apksigner) → `WinCare Pro Mobile 0.2.6.apk`, release-signed with the
   keystore kept outside this public repo. CI compile-checks Android only.
 
 Design: `DESIGN_SPEC.md` + `design/`. Product plan: `PRODUCT_BLUEPRINT.md`.

@@ -201,7 +201,8 @@ def _is_system_path(path: Path) -> bool:
     return any(frag in parts for frag in _SYSTEM_FRAGMENTS)
 
 
-def quarantine_items(items: list[CleanItem], allowed_roots: list[Path] | None = None) -> dict:
+def quarantine_items(items: list[CleanItem], allowed_roots: list[Path] | None = None,
+                     explicit_app_leftover: bool = False) -> dict:
     """Move items into quarantine. Refuses blocked/outside-root/symlink paths.
 
     allowed_roots=None means the caller is quarantining explicitly chosen
@@ -216,7 +217,13 @@ def quarantine_items(items: list[CleanItem], allowed_roots: list[Path] | None = 
     for item in items:
         src = Path(item.path)
         try:
-            blocked = is_blocked_path(src) if roots is not None else _is_system_path(src)
+            if explicit_app_leftover:
+                # User explicitly chose this app's leftover folder (0.2.6);
+                # Program Files is allowed, Windows system folders never.
+                parts = tuple(x.lower() for x in str(src).replace("\\", "/").split("/") if x)
+                blocked = any(f in parts for f in ("system32", "winsxs", "syswow64"))
+            else:
+                blocked = is_blocked_path(src) if roots is not None else _is_system_path(src)
             if src.is_symlink() or not src.is_file() or blocked:
                 skipped += 1
                 continue
