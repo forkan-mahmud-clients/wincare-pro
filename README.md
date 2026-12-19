@@ -65,11 +65,19 @@ downloads and uses all features free.
   never restarted); if the PC's LAN IP changes the phone finds its
   own PC again on the subnet (identity check first, pairing token
   only to its own PC) and reconnects forever with a 5 s backoff cap;
-  touch runs on a dedicated auto-recovering input thread, and if
-  the foreground app runs as administrator (Windows blocks touch
-  into it) the phone says so clearly instead of taps silently doing
-  nothing — the phone's "Test touch" button proves the input path,
-  and both PC and phone have a Copy-log button.
+  touch runs on a dedicated auto-recovering input thread, and the
+  phone's "Test touch" button proves the input path; both PC and
+  phone have a Copy-log button.
+  Administrator mode (0.2.1): the background service runs elevated
+  via a highest-privileges scheduled task (logon trigger, only
+  while Mobile Control is ON; turning OFF deletes the task), so
+  phone touch/keyboard works inside installer and other
+  Administrator windows too — tapping an installer's Finish from
+  the phone works. One Windows prompt at install/first enable,
+  never per use. If registration is declined, Mobile Control
+  falls back to non-elevated with a clear notice (touch then
+  cannot enter Administrator windows). The UAC secure-desktop
+  prompt itself still must be approved on the PC.
   No password, no public tunnel, no link file.
 - **Send Files (phone ⇄ PC)** — two-way file transfer when the phone is
   paired: pick any files in the Android app (Send Files icon) and they land
@@ -107,9 +115,9 @@ python3 -m unittest discover -s tests -v
 ## Build
 - Windows: GitHub Actions `windows-latest` runs tests, builds the app with
   PyInstaller (PySide6 GUI), smoke-tests it, and compiles the Inno Setup
-  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.2.0.exe`.
+  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.2.1.exe`.
 - Android: `android/build.sh` (aapt2 → kotlinc → d8 → zipalign →
-  apksigner) → `WinCare Pro Mobile 0.2.0.apk`, release-signed with the
+  apksigner) → `WinCare Pro Mobile 0.2.1.apk`, release-signed with the
   keystore kept outside this public repo. CI compile-checks Android only.
 
 Design: `DESIGN_SPEC.md` + `design/`. Product plan: `PRODUCT_BLUEPRINT.md`.

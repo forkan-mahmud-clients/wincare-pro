@@ -1162,6 +1162,13 @@ class RemoteServer:
         self.stop_requested = False
         self._last_client_mono: dict = {}
 
+    @property
+    def elevated(self) -> bool:
+        """Administrator mode (0.2.1): True when this server runs
+        elevated via the scheduled task, so phone touch/keyboard
+        reaches installer and other Administrator windows too."""
+        return bool(self.injector.self_elevated())
+
     def identity(self) -> dict:
         """Who this PC is, for phone rediscovery after an IP change.
         pc_id is a stable random id (not a secret); the phone matches
@@ -1283,6 +1290,7 @@ class RemoteServer:
                         return self._send(403, {"error": "control forbidden"})
                     return self._send(200, {
                         "ok": True, "version": __version__,
+                        "elevated": outer.elevated,
                         "pid": os.getpid(), "port": outer.port,
                         "uptime_s": int(time.monotonic() - outer._started_mono),
                         "capture": outer.broker.health(),
@@ -1358,6 +1366,7 @@ class RemoteServer:
                         "ok": True,
                         "server": "wincare",
                         "version": __version__,
+                        "elevated": outer.elevated,
                         "uptime_s": int(time.monotonic()
                                         - outer._started_mono),
                         "capture": outer.broker.health(),

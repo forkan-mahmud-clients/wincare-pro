@@ -387,7 +387,7 @@ class MainActivity : Activity() {
         c.addView(status)
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.0 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.1 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -592,12 +592,15 @@ class MainActivity : Activity() {
                         val app = fg?.optString("process")?.ifEmpty { null }
                             ?: fg?.optString("title")?.ifEmpty { null }
                             ?: "একটা app"
-                        "🔐 $app Administrator হিসেবে চলছে — Windows ওতে " +
-                            "touch ঢুকতে দেয় না। App-টা বন্ধ করুন বা " +
-                            "সাধারণভাবে চালান, তাহলেই touch কাজ করবে।"
+                        "🔐 $app Administrator হিসেবে চলছে, কিন্তু PC-র " +
+                            "WinCare Administrator mode-এ নেই। PC-তে " +
+                            "WinCare খুলে Mobile Control-এ " +
+                            "Administrator mode ON করুন (একবার " +
+                            "Windows prompt আসবে) — তাহলে installer-" +
+                            "এও touch কাজ করবে।"
                     }
                     code == 404 ->
-                        "PC-র WinCare আপডেট লাগবে (0.2.0) touch test-এর জন্য"
+                        "PC-র WinCare আপডেট লাগবে (0.2.1) touch test-এর জন্য"
                     else -> "⚠️ Touch test: ${o.optString("detail")
                         .ifEmpty { o.optString("reason").ifEmpty { "code $code" } }}"
                 }
@@ -670,8 +673,9 @@ class MainActivity : Activity() {
                         // app). Say it clearly in Bengali, throttled.
                         val nowMs = System.currentTimeMillis()
                         val msg = "🔐 সামনের app Administrator হিসেবে " +
-                            "চলছে — Windows touch ঢুকতে দিচ্ছে না। " +
-                            "App বন্ধ/সাধারণভাবে চালালে touch কাজ করবে।"
+                            "চলছে। PC-তে WinCare-এর Administrator " +
+                            "mode ON করুন (একবার prompt) — তাহলে " +
+                            "এখানেও touch কাজ করবে।"
                         ui.post { if (inControl) statusView?.text = msg }
                         if (nowMs - lastInputBlockedToastAt > 10_000) {
                             lastInputBlockedToastAt = nowMs
@@ -827,7 +831,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.0 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.1 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -2094,7 +2098,7 @@ class MainActivity : Activity() {
                 }
                 // Oldest-first plain text for copying/sending.
                 logText = (listOf(
-                    "WinCare Pro 0.2.0 connection log — $host:$port" +
+                    "WinCare Pro 0.2.1 connection log — $host:$port" +
                         if (pcHostname.isNotEmpty()) " ($pcHostname)" else "") +
                     lines.reversed()).joinToString("\n")
                 ui.post {
@@ -2584,7 +2588,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.2.0", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.2.1", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2686,7 +2690,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.2.0 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.2.1 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }

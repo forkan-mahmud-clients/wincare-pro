@@ -1648,6 +1648,17 @@ class MainWindow(QMainWindow):
         row.addWidget(self.pair_btn)
         row.addStretch(1)
         status_card.layout().addLayout(row)
+        # Administrator mode (0.2.1): elevated background service so
+        # phone touch works inside installer windows too. One
+        # Windows prompt at first enable, never per use.
+        self.admin_mode_label = label(
+            "🛡 Administrator mode: —", "muted")
+        status_card.layout().addWidget(self.admin_mode_label)
+        self.admin_mode_btn = QPushButton(
+            "🛡 Enable Administrator mode (one Windows prompt)")
+        self.admin_mode_btn.setProperty("class", "ghost")
+        self.admin_mode_btn.clicked.connect(self.enable_admin_mode)
+        status_card.layout().addWidget(self.admin_mode_btn)
         # Address shown three ways, clearly labelled, each copyable:
         # IP only, Port only, and the combined IP:port the phone app
         # also accepts pasted whole into its first box.
@@ -1838,8 +1849,43 @@ class MainWindow(QMainWindow):
             self.settings["remote_was_on"] = True
             save_settings(self.settings)
             log_activity(f"Mobile Control server started on {lan_ip()}:{self.server.port}")
+            if IS_WINDOWS and not self.server.elevated:
+                # Clear notice, not silent failure: touch still
+                # cannot enter Administrator/installer windows.
+                QMessageBox.information(
+                    self, "WinCare Pro",
+                    "Mobile Control is ON, but Administrator mode is "
+                    "OFF — phone touch will not work inside installer "
+                    "or Administrator windows.\n\nTap “Enable "
+                    "Administrator mode” and accept the one Windows "
+                    "prompt; after that it never asks again.")
         self.refresh_mobile()
         self.refresh_dashboard()
+
+    def enable_admin_mode(self):
+        """Explicit enable: may show the one-time UAC prompt."""
+        try:
+            self.server.start(prompt_elevated=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "WinCare Pro",
+                                f"Could not start server: {exc}")
+            return
+        self.settings["remote_was_on"] = True
+        save_settings(self.settings)
+        if self.server.elevated:
+            QMessageBox.information(
+                self, "WinCare Pro",
+                "🛡 Administrator mode is ON — phone touch and "
+                "keyboard now work inside installer windows too. "
+                "Windows will not ask again.")
+        else:
+            QMessageBox.information(
+                self, "WinCare Pro",
+                "Administrator mode is still OFF (prompt declined "
+                "or task registration failed — see Connection "
+                "log). Mobile Control still works for normal "
+                "windows; touch cannot enter installer windows.")
+        self.refresh_mobile()
 
     def copy_text(self, text: str):
         QApplication.clipboard().setText(text)
@@ -1891,6 +1937,26 @@ class MainWindow(QMainWindow):
         self.server_btn.setText(
             "⏹ Turn Off Mobile Control" if self.server.running
             else "▶ Turn On Mobile Control")
+        if hasattr(self, "admin_mode_label"):
+            if not IS_WINDOWS:
+                self.admin_mode_label.setText(
+                    "🛡 Administrator mode: Windows only")
+                self.admin_mode_btn.setVisible(False)
+            elif self.server.running and self.server.elevated:
+                self.admin_mode_label.setText(
+                    "🛡 Administrator mode: ON — phone touch works "
+                    "inside installer windows too")
+                self.admin_mode_btn.setVisible(False)
+            elif self.server.running:
+                self.admin_mode_label.setText(
+                    "🛡 Administrator mode: OFF — touch cannot enter "
+                    "installer/Administrator windows")
+                self.admin_mode_btn.setVisible(True)
+            else:
+                self.admin_mode_label.setText(
+                    "🛡 Administrator mode: turns on with Mobile "
+                    "Control (one Windows prompt, first time only)")
+                self.admin_mode_btn.setVisible(True)
         devices = self.server.pairing.devices()
         if hasattr(self, "send_device_combo"):
             current = self.send_device_combo.currentText()
@@ -2071,7 +2137,9 @@ def main(argv: list[str] | None = None) -> int:
     # the phone then reconnects by itself to the same pairing.
     if window.settings.get("remote_autostart") or window.settings.get("remote_was_on"):
         try:
-            window.server.start()
+            # Autostart never shows a UAC prompt unasked; the
+            # registered task (if any) starts elevated silently.
+            window.server.start(prompt_elevated=False)
             window.refresh_mobile()
         except OSError:
             pass

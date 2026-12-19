@@ -22,10 +22,28 @@ State lives in the data dir (survives updates):
                      is accepted ONLY from 127.0.0.1 with this token.
 Pairing (devices.json) and settings are untouched — same pairing,
 protocol compatible with the 0.1.8+ phone.
+
+Elevated mode (0.2.1): an installer / newly installed app runs as
+Administrator, and Windows UIPI silently drops a non-elevated
+program's touch/keyboard into it — screen visible, touch dead,
+exactly when the user needs the remote (tapping Finish). So the
+watchdog (and therefore the server it spawns) runs ELEVATED via a
+scheduled task with highest privileges, triggered at logon, only
+effective while Mobile Control is ON (the watchdog exits at once
+when OFF; turning OFF deletes the task). Registration needs admin
+once — the installer (already elevated) registers it, or the first
+Turn On shows one UAC prompt; after that, starting the task needs
+no prompt ever again. Pairing token + LAN-only rules are unchanged:
+elevation only lets our own input reach elevated windows. If task
+registration is declined/fails, we fall back to the non-elevated
+background process with a clear notice (touch then still cannot
+enter Administrator windows). The UAC secure-desktop prompt itself
+remains PC-only by Windows design — no program can click it.
 """
 from __future__ import annotations
 
 import contextlib
+import getpass
 import json
 import os
 import secrets
@@ -43,7 +61,20 @@ from .storage import data_dir, ensure_data_dir, load_settings
 IS_WINDOWS = sys.platform.startswith("win")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "WinCare Pro Mobile Control"
+TASK_NAME = "WinCare Pro Mobile Control (Admin)"
 _CHILDREN: dict = {}  # pid -> Popen for processes we spawned (reaping)
+
+
+def is_elevated() -> bool:
+    """True when this process runs with an Administrator token."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
 
 
 # ------------------------------------------------------------------ state
@@ -293,6 +324,280 @@ def set_login_autostart(enabled: bool) -> None:
         pass
 
 
+# ------------------------------------------- elevated scheduled task
+def _current_user_id() -> str:
+    """DOMAIN\\user (or MACHINE\\user) for the task principal. The
+    task must run in THIS user's interactive session — a SYSTEM or
+    other-admin task would capture/inject on the wrong desktop."""
+    user = getpass.getuser()
+    domain = os.environ.get("USERDOMAIN") or os.environ.get("COMPUTERNAME")
+    return f"{domain}\\{user}" if domain else user
+
+
+def task_xml(command: list[str], user_id: str, working_dir: str) -> str:
+    """Scheduled-task XML: logon trigger, highest privileges,
+    interactive token, no execution time limit (the schtasks CLI
+    default of 72 h would kill Mobile Control after 3 days), start
+    on demand, restart on failure, battery-friendly. Pure function
+    so it is unit-testable off Windows."""
+    from xml.sax.saxutils import escape
+
+    exe, args = command[0], " ".join(command[1:])
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>WinCare Pro Mobile Control background service (Administrator mode, so phone touch works inside installer windows). Runs only while Mobile Control is ON; turning it OFF deletes this task.</Description>
+    <URI>\\{escape(TASK_NAME)}</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{escape(user_id)}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{escape(user_id)}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{escape(exe)}</Command>
+      <Arguments>{escape(args)}</Arguments>
+      <WorkingDirectory>{escape(working_dir)}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def _schtasks(args: list[str], runner=None):
+    """Run schtasks.exe; returns (returncode, output). runner is
+    injectable for tests. Never raises."""
+    run = runner or subprocess.run
+    try:
+        proc = run(["schtasks", *args], capture_output=True, text=True,
+                   timeout=30,
+                   creationflags=0x08000000 if IS_WINDOWS else 0)
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        return proc.returncode, out
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def task_exists(runner=None) -> bool:
+    if not IS_WINDOWS and runner is None:
+        return False
+    code, _ = _schtasks(["/query", "/tn", TASK_NAME], runner)
+    return code == 0
+
+
+def register_elevated_task(runner=None) -> tuple[bool, str]:
+    """Create/replace the highest-privileges logon task. Needs an
+    Administrator token (installer, or the one-time UAC helper);
+    without it schtasks fails and the caller falls back."""
+    if not IS_WINDOWS and runner is None:
+        return False, "not Windows"
+    ensure_data_dir()
+    xml_path = data_dir() / "mobile-control-task.xml"
+    try:
+        # schtasks /xml expects UTF-16.
+        xml_path.write_text(
+            task_xml(_self_command("--remote-watchdog"),
+                     _current_user_id(), str(_app_root())),
+            encoding="utf-16")
+    except OSError as exc:
+        return False, f"could not write task file: {exc}"
+    code, out = _schtasks(
+        ["/create", "/tn", TASK_NAME, "/xml", str(xml_path), "/f"], runner)
+    if code == 0:
+        write_state(elevated_task=True)
+        log_event("elevated_task_registered",
+                  "Administrator-mode task created (logon, highest "
+                  "privileges); phone touch will work in installer "
+                  "windows")
+        return True, "registered"
+    log_event("elevated_task_failed",
+              f"schtasks create failed ({code}): {out[:200]}")
+    return False, out or f"schtasks exit {code}"
+
+
+def unregister_elevated_task(runner=None) -> tuple[bool, str]:
+    """Delete the task (Mobile Control turned OFF / uninstall).
+    A missing task is success — OFF means OFF either way."""
+    if not IS_WINDOWS and runner is None:
+        return True, "not Windows"
+    code, out = _schtasks(["/delete", "/tn", TASK_NAME, "/f"], runner)
+    if code == 0 or not task_exists(runner):
+        write_state(elevated_task=False)
+        log_event("elevated_task_removed",
+                  "Administrator-mode task deleted (Mobile Control OFF)")
+        return True, "removed"
+    log_event("elevated_task_remove_failed",
+              f"schtasks delete failed ({code}): {out[:200]}")
+    return False, out or f"schtasks exit {code}"
+
+
+def run_elevated_task(runner=None) -> tuple[bool, str]:
+    """Start the task now. Starting an already-registered
+    highest-privileges task for your own user needs NO UAC prompt —
+    that is the whole point: one prompt at install/enable, never
+    per use."""
+    if not IS_WINDOWS and runner is None:
+        return False, "not Windows"
+    code, out = _schtasks(["/run", "/tn", TASK_NAME], runner)
+    if code == 0:
+        log_event("elevated_task_started",
+                  "Administrator-mode watchdog started via task")
+        return True, "started"
+    log_event("elevated_task_start_failed",
+              f"schtasks run failed ({code}): {out[:200]}")
+    return False, out or f"schtasks exit {code}"
+
+
+def _launch_elevated_helper(mode: str) -> tuple[bool, str]:
+    """Relaunch this exe elevated for a one-shot job (register /
+    unregister the task). This is the ONE UAC prompt, at enable
+    time only. Returns (launched, detail); a declined prompt is
+    reported, never retried in a loop."""
+    if not IS_WINDOWS:
+        return False, "not Windows"
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class SHELLEXECUTEINFOW(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD),
+                        ("fMask", wintypes.ULONG),
+                        ("hwnd", wintypes.HWND),
+                        ("lpVerb", wintypes.LPCWSTR),
+                        ("lpFile", wintypes.LPCWSTR),
+                        ("lpParameters", wintypes.LPCWSTR),
+                        ("lpDirectory", wintypes.LPCWSTR),
+                        ("nShow", ctypes.c_int),
+                        ("hInstApp", wintypes.HINSTANCE),
+                        ("lpIDList", ctypes.c_void_p),
+                        ("lpClass", wintypes.LPCWSTR),
+                        ("hkeyClass", wintypes.HKEY),
+                        ("dwHotKey", wintypes.DWORD),
+                        ("hIcon", wintypes.HANDLE),
+                        ("hProcess", wintypes.HANDLE)]
+
+        cmd = _self_command(mode)
+        info = SHELLEXECUTEINFOW()
+        info.cbSize = ctypes.sizeof(info)
+        info.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
+        info.lpVerb = "runas"
+        info.lpFile = cmd[0]
+        info.lpParameters = subprocess.list2cmdline(cmd[1:])
+        info.lpDirectory = str(_app_root())
+        info.nShow = 0  # SW_HIDE
+        if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(info)):
+            err = ctypes.GetLastError()
+            if err == 1223:  # ERROR_CANCELLED: user said No to UAC
+                return False, "declined"
+            return False, f"ShellExecuteEx error {err}"
+        if info.hProcess:
+            # Wait for the helper to finish registering (bounded).
+            ctypes.windll.kernel32.WaitForSingleObject(info.hProcess,
+                                                       30_000)
+            ctypes.windll.kernel32.CloseHandle(info.hProcess)
+        return True, "launched"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def ensure_elevated_watchdog(prompt: bool = True) -> str:
+    """Get the elevated watchdog running. Returns one of:
+    "elevated"  task started (or already running elevated),
+    "declined"  user said No to the one-time UAC prompt,
+    "fallback"  could not register/start; caller runs the plain
+                non-elevated background process and says so.
+    prompt=False (GUI autostart) never shows UAC unasked: it uses
+    an existing task, else falls back quietly."""
+    if not IS_WINDOWS:
+        return "fallback"
+    state = read_state()
+    if state.get("watchdog_elevated") and pid_alive(state.get("watchdog_pid")):
+        return "elevated"
+    if task_exists():
+        ok, _ = run_elevated_task()
+        return "elevated" if ok else "fallback"
+    if is_elevated():
+        ok, _ = register_elevated_task()
+        if ok:
+            ok, _ = run_elevated_task()
+            return "elevated" if ok else "fallback"
+        return "fallback"
+    if not prompt:
+        log_event("elevated_task_skipped",
+                  "no Administrator task yet and autostart must not "
+                  "prompt; running non-elevated until Turn On")
+        return "fallback"
+    # One-time UAC: elevated helper registers the task AND starts
+    # it (see app_entry --register-remote-task), so after this the
+    # user is never prompted again.
+    launched, detail = _launch_elevated_helper("--register-remote-task")
+    if not launched:
+        if detail == "declined":
+            write_state(elevated_declined_at=int(time.time()))
+            log_event("elevated_task_declined",
+                      "user declined the one-time Administrator "
+                      "prompt; touch cannot enter installer windows "
+                      "until Administrator mode is enabled")
+            return "declined"
+        log_event("elevated_task_failed",
+                  f"elevated helper failed: {detail}")
+        return "fallback"
+    return "elevated" if task_exists() else "fallback"
+
+
+def register_task_helper(if_wanted: bool = False) -> int:
+    """Elevated one-shot entry (--register-remote-task): register
+    the task and start the watchdog. if_wanted (installer): skip
+    when the user previously turned Mobile Control OFF — respect
+    that choice across updates; first install registers so the
+    first Turn On needs no prompt."""
+    if if_wanted:
+        state = read_state()
+        if state and not state.get("desired_on"):
+            log_event("elevated_task_skipped",
+                      "installer: Mobile Control was OFF, task not "
+                      "re-registered")
+            return 0
+    ok, detail = register_elevated_task()
+    if not ok:
+        return 1
+    if read_state().get("desired_on"):
+        run_elevated_task()
+    return 0
+
+
+def unregister_task_helper() -> int:
+    ok, _ = unregister_elevated_task()
+    return 0 if ok else 1
+
+
 # ------------------------------------------------------------- control API
 def control_request(port: int, method: str, path: str,
                     body: dict | None = None, timeout: float = 2.0):
@@ -339,7 +644,8 @@ RESTART_BACKOFF_MAX_S = 120.0
 
 
 def watchdog_decision(status: dict | None, pid_is_alive: bool,
-                      unresponsive_for_s: float = 0.0) -> tuple[str, str]:
+                      unresponsive_for_s: float = 0.0,
+                      self_elevated: bool = False) -> tuple[str, str]:
     """Pure watchdog decision: (action, reason).
 
     action: ok | wait | spawn | restart.
@@ -362,6 +668,14 @@ def watchdog_decision(status: dict | None, pid_is_alive: bool,
             return ("restart",
                     f"health unresponsive {unresponsive_for_s:.0f}s")
         return "wait", f"server silent {unresponsive_for_s:.0f}s (grace)"
+    # 0.2.1 upgrade path: an elevated watchdog supervising a
+    # non-elevated server (started before the task existed, or by
+    # the old version) restarts it elevated, so touch starts
+    # working inside installer windows without user action.
+    if self_elevated and status.get("elevated") is False:
+        return ("restart",
+                "server not elevated; restarting in Administrator "
+                "mode so touch works in installer windows")
     capture = status.get("capture") or {}
     state = capture.get("state")
     failing_ms = capture.get("failing_for_ms") or 0
@@ -397,9 +711,11 @@ def run_server() -> int:
     import socket as _socket
     write_state(server_pid=os.getpid(), server_started_at=int(time.time()),
                 port=port, version=__version__, lan_ip=lan_ip(),
-                hostname=_socket.gethostname(), pc_id=pc_id())
+                hostname=_socket.gethostname(), pc_id=pc_id(),
+                server_elevated=is_elevated())
     log_event("server_started",
-              f"background process pid {os.getpid()} port {port} v{__version__}")
+              f"background process pid {os.getpid()} port {port} "
+              f"v{__version__} elevated={is_elevated()}")
     try:
         last_ip = server.lan_ip_current
         while True:
@@ -427,14 +743,22 @@ def run_watchdog() -> int:
     state = read_state()
     other = int(state.get("watchdog_pid") or 0)
     seen = float(state.get("watchdog_seen_at") or 0)
+    # 0.2.1: an elevated watchdog takes over from a non-elevated
+    # one (the old one sees watchdog_pid change and exits). Two
+    # watchdogs at the same level: first live one wins.
+    takeover = is_elevated() and not state.get("watchdog_elevated")
     if other and other != os.getpid() and pid_alive(other) \
-            and time.time() - seen < 15:
+            and time.time() - seen < 15 and not takeover:
         return 0  # another live watchdog already supervises
     # A stale heartbeat means the recorded pid is dead, wedged, or
     # reused by an unrelated process — take over instead of exiting
     # and leaving Mobile Control unsupervised forever.
-    write_state(watchdog_pid=os.getpid(), watchdog_seen_at=time.time())
-    log_event("watchdog_started", f"pid {os.getpid()}")
+    write_state(watchdog_pid=os.getpid(), watchdog_seen_at=time.time(),
+                watchdog_elevated=is_elevated())
+    log_event("watchdog_started",
+              f"pid {os.getpid()} elevated={is_elevated()}"
+              + (" (took over from non-elevated watchdog)"
+                 if takeover and other else ""))
     backoff = 1.0
     restart_backoff = 5.0
     restart_cooldown_until = 0.0
@@ -448,6 +772,13 @@ def run_watchdog() -> int:
             state = read_state()
             if not state.get("desired_on"):
                 break
+            owner = int(state.get("watchdog_pid") or 0)
+            if owner and owner != os.getpid() and pid_alive(owner):
+                # Superseded (elevated watchdog took over): exit
+                # quietly instead of fighting over the server.
+                log_event("watchdog_superseded",
+                          f"pid {os.getpid()} replaced by {owner}")
+                break
             port = int(state.get("port") or 8765)
             status = control_status(port)
             now = time.monotonic()
@@ -459,7 +790,7 @@ def run_watchdog() -> int:
                                 if unresponsive_since else 0.0)
             action, reason = watchdog_decision(
                 status, pid_alive(state.get("server_pid")),
-                unresponsive_for)
+                unresponsive_for, self_elevated=is_elevated())
             if action == "ok":
                 backoff = 1.0
                 restart_backoff = 5.0
@@ -554,6 +885,7 @@ class RemoteController:
         from .pairing import PairingManager
 
         self.pairing = PairingManager()   # devices.json is shared file
+        self.elevated_mode = "fallback"
         self.tracker = _RemoteTracker(self)
         self.outgoing = _RemoteOutgoing(self)
 
@@ -561,15 +893,35 @@ class RemoteController:
     def running(self) -> bool:
         return server_healthy(self.port)
 
-    def start(self) -> None:
+    @property
+    def elevated(self) -> bool:
+        """Is the running server in Administrator mode?"""
+        data = control_status(self.port)
+        if data is not None:
+            return bool(data.get("elevated"))
+        return bool(read_state().get("server_elevated"))
+
+    def start(self, prompt_elevated: bool = True) -> None:
         write_state(desired_on=True, port=self.port)
         set_login_autostart(True)
+        # 0.2.1: prefer the elevated scheduled task so phone touch
+        # works inside installer/Administrator windows too. One
+        # UAC prompt at first enable (explicit Turn On only —
+        # autostart passes prompt_elevated=False and never prompts
+        # unasked); after registration, no prompt ever again.
+        # Declined/failed registration falls back to the plain
+        # background process below, with the reason in the log and
+        # the GUI showing Administrator mode OFF.
+        elevated_mode = ensure_elevated_watchdog(
+            prompt=prompt_elevated) if IS_WINDOWS else "fallback"
+        self.elevated_mode = elevated_mode
         # Wait for the server to answer. Probing with a short timeout
         # keeps this snappy when the port is refused (nothing up yet)
         # and bounded when something hung holds it. If the watchdog
         # itself died (spawn failure), respawn it once instead of
         # waiting out the whole deadline on a corpse.
-        deadline = time.monotonic() + 20
+        started_at = time.monotonic()
+        deadline = started_at + 30
         spawned_pid = None
         spawned_at = 0.0
         spawns = 0
@@ -582,7 +934,13 @@ class RemoteController:
             # its first heartbeat before we judge it dead/stale.
             starting = spawned_pid and pid_alive(spawned_pid) and \
                 time.monotonic() - spawned_at < 10
-            if not watchdog_ok and not starting:
+            # Elevated task starting / taking over: give it time
+            # before spawning a non-elevated watchdog that would
+            # fight it. Only fall back if it never shows up.
+            elevated_starting = (
+                elevated_mode == "elevated"
+                and time.monotonic() - started_at < 15)
+            if not watchdog_ok and not starting and not elevated_starting:
                 if spawns >= 2:
                     break  # two watchdogs died: fail with the log path
                 spawned_pid = _spawn_detached("--remote-watchdog")
@@ -594,7 +952,15 @@ class RemoteController:
             status, data = control_request(
                 self.port, "GET", "/api/control/status", timeout=0.6)
             if status == 200 and data.get("ok"):
-                return
+                # Server up but not yet elevated while the elevated
+                # watchdog restarts it: keep waiting briefly so
+                # Turn On returns with Administrator mode really on.
+                if elevated_mode == "elevated" \
+                        and data.get("elevated") is False \
+                        and time.monotonic() - started_at < 15:
+                    pass
+                else:
+                    return
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.2)
@@ -607,6 +973,21 @@ class RemoteController:
         set_login_autostart(False)
         control_request(self.port, "POST", "/api/control/stop", {})
         log_event("mobile_control_off", "turned off from PC GUI")
+        # OFF means OFF: delete the Administrator task too, so
+        # nothing elevated remains registered. Deleting our own
+        # task normally needs no prompt; if Windows refuses, one
+        # UAC helper finishes the removal (explicit Turn Off only).
+        if IS_WINDOWS and task_exists():
+            ok, _detail = unregister_elevated_task()
+            if not ok:
+                launched, detail = _launch_elevated_helper(
+                    "--unregister-remote-task")
+                if not launched:
+                    log_event(
+                        "elevated_task_remove_pending",
+                        "task still registered but Mobile Control is "
+                        f"OFF, so it does nothing ({detail}); it "
+                        "will be removed on next enable/uninstall")
 
     def new_pairing_code(self) -> str:
         if not self.running:

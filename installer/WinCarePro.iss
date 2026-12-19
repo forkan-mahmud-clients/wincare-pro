@@ -4,7 +4,7 @@
 ; by install, upgrade or uninstall.
 
 #define AppName "WinCare Pro"
-#define AppVersion "0.2.0"
+#define AppVersion "0.2.1"
 #define AppPublisher "Forkan Mahmud"
 #define AppExe "WinCare Pro.exe"
 
@@ -50,12 +50,14 @@ Name: "{autodesktop}\WinCare Pro"; Filename: "{app}\{#AppExe}"; Tasks: desktopic
 [Run]
 ; Firewall: Private profile + LocalSubnet only, for the paired-phone server.
 Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""WinCare Pro Mobile Control"" dir=in action=allow protocol=TCP localport=8765 profile=private remoteip=localsubnet program=""{app}\{#AppExe}"""; Flags: runhidden; Tasks: firewall; StatusMsg: "Setting up Mobile Control firewall rule..."
+Filename: "{app}\{#AppExe}"; Parameters: "--register-remote-task-if-wanted"; Flags: runhidden waituntilterminated; StatusMsg: "Setting up Mobile Control Administrator mode (phone touch in installer windows)..."
 Filename: "{app}\{#AppExe}"; Parameters: "--remote-watchdog"; Flags: nowait runhidden; StatusMsg: "Restoring Mobile Control background service..."
 Filename: "{app}\{#AppExe}"; Description: "Launch WinCare Pro"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""WinCare Pro Mobile Control"""; Flags: runhidden; RunOnceId: "RemoveFirewallRule"
 Filename: "reg"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v ""WinCare Pro Mobile Control"" /f"; Flags: runhidden; RunOnceId: "RemoveMobileControlAutostart"
+Filename: "schtasks"; Parameters: "/delete /tn ""WinCare Pro Mobile Control (Admin)"" /f"; Flags: runhidden; RunOnceId: "RemoveMobileControlAdminTask"
 
 ; NOTE: No [UninstallDelete] for %LOCALAPPDATA%\WinCarePro on purpose —
 ; settings, pairing, quarantine and logs survive uninstall/reinstall.

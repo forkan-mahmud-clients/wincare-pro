@@ -41,6 +41,19 @@ def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "--remote-watchdog":
         from pccleaner.server_process import run_watchdog
         return run_watchdog()
+    # 0.2.1 elevated one-shot helpers (run as Administrator via
+    # the installer or the one-time UAC prompt at first enable):
+    # register/unregister the highest-privileges scheduled task so
+    # phone touch works inside installer windows.
+    if len(sys.argv) > 1 and sys.argv[1] == "--register-remote-task":
+        from pccleaner.server_process import register_task_helper
+        return register_task_helper()
+    if len(sys.argv) > 1 and sys.argv[1] == "--register-remote-task-if-wanted":
+        from pccleaner.server_process import register_task_helper
+        return register_task_helper(if_wanted=True)
+    if len(sys.argv) > 1 and sys.argv[1] == "--unregister-remote-task":
+        from pccleaner.server_process import unregister_task_helper
+        return unregister_task_helper()
     if len(sys.argv) > 1:
         from pccleaner.cli import main as cli_main
 
