@@ -52,21 +52,27 @@ class ElevationGuaranteeTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_verify_require_elevated_rejects_non_elevated(self):
-        from pccleaner.remote_server import RemoteServer
+        from pccleaner.remote_server import InputInjector, RemoteServer
         port = free_port()
-        server = RemoteServer(port=port)
-        server.start()
-        try:
-            ok, detail = self.sp.verify_listening(port)
-            self.assertTrue(ok, detail)          # listening
-            self.assertFalse(detail["elevated"])  # Linux test rig
-            ok, detail = self.sp.verify_listening(
-                port, require_elevated=True)
-            self.assertFalse(ok)
-            self.assertTrue(detail["listening"])
-            self.assertIn("NOT elevated", detail["error"])
-        finally:
-            server.stop()
+        # Windows CI runs as Administrator, so the in-process test
+        # server would truthfully report elevated=true. Mock the
+        # elevation probe to simulate the non-elevated fallback
+        # server this test is about, on every platform.
+        with mock.patch.object(InputInjector, "self_elevated",
+                               return_value=False):
+            server = RemoteServer(port=port)
+            server.start()
+            try:
+                ok, detail = self.sp.verify_listening(port)
+                self.assertTrue(ok, detail)          # listening
+                self.assertFalse(detail["elevated"])  # mocked probe
+                ok, detail = self.sp.verify_listening(
+                    port, require_elevated=True)
+                self.assertFalse(ok)
+                self.assertTrue(detail["listening"])
+                self.assertIn("NOT elevated", detail["error"])
+            finally:
+                server.stop()
 
     def test_already_listening_non_elevated_upgrades_via_task(self):
         """The exact 0.2.3 bug: must NOT short-circuit."""
