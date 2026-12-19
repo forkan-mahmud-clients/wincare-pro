@@ -12,7 +12,10 @@ Security model:
 Endpoints (Android app contract):
   POST /api/pair {code, device_name} -> {token, device_id}
   Bearer auth for everything else:
-  GET  /screen.jpg?w=&q=   GET /api/status   GET /api/apps
+  GET  /screen.jpg?w=&q=&since=<seq>&lag=<ms>  (304 when unchanged;
+       X-Frame-Seq / X-Frame-Ts / X-Frame-Age-Ms headers; served from
+       the capture thread's latest frame, never captured on request)
+  GET  /api/status   GET /api/apps
   GET  /api/launchers
   POST /api/click /api/move /api/moveto /api/mouse /api/scroll
        /api/key /api/type /api/power /api/launch /api/close
@@ -181,20 +184,237 @@ class InputInjector:
             time.sleep(0.005)
 
 
-def grab_jpeg(width: int = 720, quality: int = 55) -> bytes | None:
+def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
+                   force_encode: bool = True):
+    """Grab + resize + (maybe) JPEG-encode one frame.
+
+    Returns (jpeg_or_None, width, height, thumb_bytes) or None when the
+    screen cannot be grabbed. jpeg is None when the screen is visually
+    unchanged since prev_thumb and force_encode is False — the caller
+    then keeps serving the previous frame (304 to up-to-date clients)
+    instead of burning CPU re-encoding an identical picture on a
+    low-RAM PC. Change detection uses a 160x90 grayscale thumbnail;
+    a forced encode at least once a second (broker policy) still
+    catches sub-threshold changes such as a lone cursor move.
+    """
     try:
-        from PIL import Image, ImageDraw, ImageGrab
+        from PIL import Image, ImageGrab
     except Exception:
         return None
     try:
         img = ImageGrab.grab()
     except Exception:
         return None
+    if img.mode != "RGB":
+        img = img.convert("RGB")
     if width and img.width > width:
-        img = img.resize((width, int(img.height * width / img.width)))
+        # BILINEAR + reducing_gap is far cheaper than the default
+        # BICUBIC on a Chrome-heavy 3.9 GB PC and looks the same at
+        # phone size; the old per-request BICUBIC resize was a major
+        # freeze contributor.
+        img = img.resize((width, max(1, int(img.height * width / img.width))),
+                         Image.BILINEAR, reducing_gap=2.0)
+    thumb = img.resize((160, 90), Image.BILINEAR).convert("L").tobytes()
+    if prev_thumb is not None and not force_encode and len(prev_thumb) == len(thumb):
+        differing = sum(1 for a, b in zip(thumb, prev_thumb) if abs(a - b) > 12)
+        if differing <= len(thumb) * 0.0005:   # <=0.05% of pixels moved
+            return None, img.width, img.height, thumb
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, "JPEG", quality=quality)
-    return buf.getvalue()
+    img.save(buf, "JPEG", quality=quality)
+    return buf.getvalue(), img.width, img.height, thumb
+
+
+def grab_jpeg(width: int = 720, quality: int = 55) -> bytes | None:
+    result = _capture_frame(width, quality)
+    return result[0] if result else None
+
+
+# Adaptive stream profiles, sharpest first. The broker starts at
+# 1280/q60 and steps down only when the phone reports high fetch lag,
+# stepping back up when lag stays low — sharp when the LAN/PC can
+# keep up, smooth instead of frozen when they cannot.
+STREAM_PROFILES = ((1280, 60), (1152, 55), (960, 50), (800, 45), (640, 40))
+STREAM_TARGET_PERIOD = 0.10        # capture at most ~10 fps
+STREAM_DEMAND_TTL = 6.0            # stop capturing when nobody watches
+STREAM_FORCE_ENCODE_AFTER = 1.0    # re-encode at least 1x/s (cursor)
+
+
+class FrameBroker:
+    """Dedicated capture thread serving latest-frame-only.
+
+    0.1.6 anti-freeze overhaul. Before, every /screen.jpg poll ran
+    ImageGrab + resize + JPEG encode inside the request thread, so a
+    slow capture (low-RAM PC, Chrome busy) directly froze the phone
+    picture, and unchanged screens were re-encoded ~6x/s. Now one
+    capture thread owns grabbing/encoding, drops stale frames (only
+    the newest is kept — no queue to fall behind), and request
+    threads just hand out the cached bytes instantly. Other
+    endpoints (status/apps/file polls) can never block the screen.
+    """
+
+    def __init__(self, capture_fn=None) -> None:
+        self._capture = capture_fn or _capture_frame
+        self._cond = threading.Condition()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._seq = 0
+        self._jpeg: bytes | None = None
+        self._width = 0
+        self._height = 0
+        self._ts_wall = 0.0          # epoch seconds of latest frame
+        self._ts_mono = 0.0
+        self._thumb: bytes | None = None
+        self._last_encode_mono = 0.0
+        self._last_checked_mono = 0.0
+        self._last_demand_mono = 0.0
+        self._max_width = STREAM_PROFILES[0][0]
+        self._profile_idx = 0
+        self._last_adapt_mono = 0.0
+        self._good_streak = 0
+        self._capture_errors = 0
+        self._last_req_width = 0
+        self._encoded_frames = 0
+        self._skipped_unchanged = 0
+
+    # -- lifecycle ---------------------------------------------------
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="wincare-capture")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+        if self._thread:
+            self._thread.join(timeout=2)
+            self._thread = None
+
+    # -- client side ---------------------------------------------------
+    def request(self, since: int = 0, max_width: int = 1280,
+                lag_ms: float | None = None, wait_s: float = 0.30):
+        """Latest frame dict, or None if capture is unavailable.
+
+        Waits briefly for a frame newer than `since` (so a healthy
+        client gets ~10 fps without busy polling), then returns the
+        cached frame immediately — never blocks on capture/encode.
+        `changed` is False when seq == since (caller answers 304).
+        """
+        deadline = time.monotonic() + max(0.0, wait_s)
+        with self._cond:
+            self._last_demand_mono = time.monotonic()
+            if max_width:
+                self._max_width = max(320, min(1920, int(max_width)))
+            self._adapt(lag_ms)
+            while True:
+                if self._jpeg is not None and self._seq != since:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._stop.is_set():
+                    break
+                self._cond.wait(timeout=remaining)
+                self._last_demand_mono = time.monotonic()
+            if self._jpeg is None:
+                return None
+            now_mono = time.monotonic()
+            return {
+                "seq": self._seq,
+                "jpeg": self._jpeg,
+                "width": self._width,
+                "height": self._height,
+                "ts_ms": int(self._ts_wall * 1000),
+                "age_ms": max(0, int((now_mono - self._ts_mono) * 1000)),
+                "changed": self._seq != since,
+                "profile": STREAM_PROFILES[self._profile_idx],
+            }
+
+    def _adapt(self, lag_ms: float | None) -> None:
+        """Step quality down on high client lag, back up when smooth.
+
+        Caller holds the condition lock. Hysteresis + cooldowns stop
+        oscillation; a single slow frame never degrades the picture.
+        """
+        if lag_ms is None:
+            return
+        now = time.monotonic()
+        if lag_ms > 800:
+            self._good_streak = 0
+            if (self._profile_idx < len(STREAM_PROFILES) - 1
+                    and now - self._last_adapt_mono >= 1.5):
+                self._profile_idx += 1
+                self._last_adapt_mono = now
+        elif lag_ms < 300:
+            self._good_streak += 1
+            if (self._profile_idx > 0 and self._good_streak >= 12
+                    and now - self._last_adapt_mono >= 3.0):
+                self._profile_idx -= 1
+                self._last_adapt_mono = now
+                self._good_streak = 0
+        else:
+            self._good_streak = 0
+
+    def stats(self) -> dict:
+        with self._cond:
+            return {"seq": self._seq, "profile_idx": self._profile_idx,
+                    "profile": STREAM_PROFILES[self._profile_idx],
+                    "encoded": self._encoded_frames,
+                    "skipped_unchanged": self._skipped_unchanged,
+                    "capture_errors": self._capture_errors}
+
+    # -- capture thread ------------------------------------------------
+    def _effective_profile(self):
+        width, quality = STREAM_PROFILES[self._profile_idx]
+        return min(width, self._max_width), quality
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            with self._cond:
+                idle = time.monotonic() - self._last_demand_mono > STREAM_DEMAND_TTL
+                width, quality = self._effective_profile()
+                prev_thumb = self._thumb
+                force = (
+                    self._jpeg is None
+                    or time.monotonic() - self._last_encode_mono
+                    >= STREAM_FORCE_ENCODE_AFTER
+                    or width != self._last_req_width)
+            if idle:
+                self._stop.wait(0.2)
+                continue
+            started = time.monotonic()
+            try:
+                with self._cond:
+                    self._last_req_width = width
+                result = self._capture(width, quality, prev_thumb, force)
+            except Exception:
+                result = None
+            now = time.monotonic()
+            with self._cond:
+                self._last_checked_mono = now
+                if result is None:
+                    self._capture_errors += 1
+                    self._cond.notify_all()
+                else:
+                    jpeg, w, h, thumb = result
+                    self._thumb = thumb
+                    if jpeg is None:
+                        self._skipped_unchanged += 1
+                    else:
+                        self._seq += 1
+                        self._jpeg = jpeg
+                        self._width, self._height = w, h
+                        self._ts_wall = time.time()
+                        self._ts_mono = now
+                        self._last_encode_mono = now
+                        self._encoded_frames += 1
+                    self._cond.notify_all()
+            # Pace to ~10 fps max; if capture itself was slow, go
+            # straight to the next (newest) frame — never catch up
+            # through a backlog, which is what made it feel frozen.
+            elapsed = time.monotonic() - started
+            self._stop.wait(max(0.01, STREAM_TARGET_PERIOD - elapsed))
 
 
 def _first_existing(*paths):
@@ -239,15 +459,47 @@ def power_action(action: str) -> bool:
     return True
 
 
+class _HttpServer(ThreadingHTTPServer):
+    daemon_threads = True        # a stuck client can never block shutdown
+    block_on_close = False
+    request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        # A phone closing a keep-alive socket mid-stream is normal,
+        # not a server error worth a traceback.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError,
+                            ConnectionAbortedError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class RemoteServer:
-    def __init__(self, port: int = 8765) -> None:
+    def __init__(self, port: int = 8765, capture_fn=None) -> None:
         self.port = port
         self.pairing = PairingManager()
         self.injector = InputInjector()
         self.tracker = ft.TransferTracker()
         self.outgoing = ft.OutgoingQueue()
+        self.broker = FrameBroker(capture_fn=capture_fn)
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._cache: dict = {}
+        self._cache_lock = threading.Lock()
+
+    def _cached(self, key, ttl, fn):
+        """Short-TTL cache so status/apps polls (cpu_percent blocks
+        0.2 s, process iteration walks every process) cannot starve
+        the screen stream on a low-RAM PC."""
+        now = time.monotonic()
+        with self._cache_lock:
+            hit = self._cache.get(key)
+            if hit and now - hit[0] < ttl:
+                return hit[1]
+        value = fn()
+        with self._cache_lock:
+            self._cache[key] = (time.monotonic(), value)
+        return value
 
     @property
     def running(self) -> bool:
@@ -261,9 +513,14 @@ class RemoteServer:
         class Handler(BaseHTTPRequestHandler):
             server_version = "WinCarePro"
             protocol_version = "HTTP/1.1"   # keep-alive for fast transfers
+            timeout = 30   # a dead/slow client thread dies, never hangs
 
             def setup(self):
                 super().setup()
+                try:
+                    self.connection.settimeout(30)
+                except OSError:
+                    pass
                 try:  # low latency + large socket buffers for throughput
                     self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, ft.CHUNK)
@@ -274,7 +531,7 @@ class RemoteServer:
             def log_message(self, *args):
                 pass
 
-            def _send(self, code, body, ctype="application/json"):
+            def _send(self, code, body, ctype="application/json", headers=None):
                 if isinstance(body, (dict, list)):
                     body = json.dumps(body).encode()
                 elif isinstance(body, str):
@@ -283,6 +540,8 @@ class RemoteServer:
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                for name, value in (headers or {}).items():
+                    self.send_header(name, str(value))
                 self.end_headers()
                 try:
                     self.wfile.write(body)
@@ -330,16 +589,30 @@ class RemoteServer:
                 if url.path == "/screen.jpg":
                     q = parse_qs(url.query)
                     try:
-                        w = max(200, min(1920, int(q.get("w", ["720"])[0])))
-                        qu = max(20, min(90, int(q.get("q", ["55"])[0])))
+                        w = max(320, min(1920, int(q.get("w", ["1280"])[0])))
+                        since = max(0, int(q.get("since", ["0"])[0]))
+                        lag = float(q["lag"][0]) if "lag" in q else None
                     except ValueError:
-                        w, qu = 720, 55
-                    data = grab_jpeg(w, qu)
-                    if data is None:
+                        w, since, lag = 1280, 0, None
+                    # Served from the capture thread's latest frame:
+                    # this request never grabs/resizes/encodes, so it
+                    # cannot freeze behind a slow capture.
+                    frame = outer.broker.request(since=since, max_width=w,
+                                                 lag_ms=lag)
+                    if frame is None:
                         return self._send(503, {"error": "screen unavailable"})
-                    return self._send(200, data, "image/jpeg")
+                    headers = {
+                        "X-Frame-Seq": frame["seq"],
+                        "X-Frame-Ts": frame["ts_ms"],
+                        "X-Frame-Age-Ms": frame["age_ms"],
+                        "X-Frame-Width": frame["width"],
+                        "X-Frame-Height": frame["height"],
+                    }
+                    if not frame["changed"]:
+                        return self._send(304, b"", "image/jpeg", headers)
+                    return self._send(200, frame["jpeg"], "image/jpeg", headers)
                 if url.path == "/api/status":
-                    info = system_info()
+                    info = outer._cached("status", 2.0, system_info)
                     uptime = int(time.time() - psutil.boot_time()) if psutil else 0
                     return self._send(200, {
                         "host": socket.gethostname(),
@@ -353,7 +626,8 @@ class RemoteServer:
                 if url.path == "/api/apps":
                     from .windows_api import PROTECTED_PROCESSES
 
-                    rows = top_processes(18)
+                    rows = [dict(r) for r in
+                            outer._cached("apps", 5.0, lambda: top_processes(18))]
                     for row in rows:
                         row["protected"] = row["name"].lower() in PROTECTED_PROCESSES
                         row.pop("pids", None)
@@ -521,11 +795,13 @@ class RemoteServer:
                 return self._send(200, {"ok": True, "name": final.name,
                                         "size": size, "folder": str(folder)})
 
-        self._httpd = ThreadingHTTPServer(("0.0.0.0", self.port), Handler)
+        self.broker.start()
+        self._httpd = _HttpServer(("0.0.0.0", self.port), Handler)
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
+        self.broker.stop()
         if self._httpd:
             self._httpd.shutdown()
             self._httpd.server_close()

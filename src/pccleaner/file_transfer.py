@@ -176,7 +176,11 @@ class OutgoingQueue:
 
         ensure_data_dir()
         path = self._path()
-        tmp = path.with_suffix(".json.tmp")
+        # Unique tmp per writer: a shared tmp path races when the GUI
+        # and server queues save at the same time (same bug class as
+        # the 0.1.5 pairing-store race).
+        tmp = path.with_name(
+            f"transfer_queue.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(rows, indent=2), encoding="utf-8")
         os.replace(tmp, path)
 
@@ -220,16 +224,20 @@ class OutgoingQueue:
 
     def pending_for(self, device_id: str) -> list[dict]:
         with self._lock:
-            rows = self._prune(self._load())
-            self._save(rows)
+            loaded = self._load()
+            rows = self._prune(loaded)
+            if len(rows) != len(loaded):
+                self._save(rows)
         return [{k: r[k] for k in ("id", "name", "size", "queued_at")}
                 for r in rows if r.get("device_id") == device_id]
 
     def get_for(self, transfer_id: str, device_id: str) -> dict | None:
         """Entry only if it belongs to this device and the file is unchanged."""
         with self._lock:
-            rows = self._prune(self._load())
-            self._save(rows)
+            loaded = self._load()
+            rows = self._prune(loaded)
+            if len(rows) != len(loaded):
+                self._save(rows)
         for row in rows:
             if (secrets.compare_digest(row.get("id", ""), transfer_id)
                     and row.get("device_id") == device_id):

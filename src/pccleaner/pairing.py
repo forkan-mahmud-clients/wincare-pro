@@ -42,6 +42,13 @@ TOKEN_TTL_SECONDS = 0
 LAST_SEEN_WRITE_INTERVAL = 60  # seconds; validate() is called per request
 
 _LOCK = threading.RLock()
+# In-memory copy of devices.json keyed by (path, mtime_ns, size).
+# validate() runs on EVERY screen poll (~10/s in 0.1.6); re-reading
+# and re-parsing the file under the global lock each time put disk
+# I/O on the stream's critical path. The cache is only trusted while
+# the file's mtime+size are unchanged, so external edits/revokes and
+# corruption are still seen immediately.
+_CACHE: dict = {"key": None, "devices": None}
 
 
 class PairingStoreError(Exception):
@@ -54,14 +61,27 @@ def _devices_path() -> Path:
 
 def _load_devices_strict() -> list[dict]:
     path = _devices_path()
-    if not path.exists():
+    try:
+        stat = path.stat()
+    except OSError:
+        _CACHE["key"] = None
+        _CACHE["devices"] = None
         return []
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    if _CACHE["key"] == key and _CACHE["devices"] is not None:
+        return _CACHE["devices"]
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError) as exc:
+        _CACHE["key"] = None
+        _CACHE["devices"] = None
         raise PairingStoreError(str(exc)) from exc
     if not isinstance(data, list):
+        _CACHE["key"] = None
+        _CACHE["devices"] = None
         raise PairingStoreError("devices.json is not a list")
+    _CACHE["key"] = key
+    _CACHE["devices"] = data
     return data
 
 
@@ -80,6 +100,13 @@ def _save_devices(devices: list[dict]) -> None:
         f"devices.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(devices, indent=2), encoding="utf-8")
     os.replace(tmp, path)
+    try:
+        stat = path.stat()
+        _CACHE["key"] = (str(path), stat.st_mtime_ns, stat.st_size)
+        _CACHE["devices"] = devices
+    except OSError:
+        _CACHE["key"] = None
+        _CACHE["devices"] = None
 
 
 class PairingManager:

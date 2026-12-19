@@ -48,6 +48,7 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
@@ -120,6 +121,13 @@ class MainActivity : Activity() {
     private var fsCursorX = 0.5             // PC cursor position (fraction)
     private var fsCursorY = 0.5
     private var statusView: TextView? = null
+    private var fsAgeView: TextView? = null   // subtle frame-age pill (fullscreen)
+    // ---- anti-freeze stream state (0.1.6) ----
+    @Volatile private var lastAliveMs = 0L    // last 200/304 frame response
+    @Volatile private var lastFrameMs = 0L    // last NEW frame shown
+    @Volatile private var lastSeq = 0L
+    @Volatile private var activeScreenConn: HttpURLConnection? = null
+    @Volatile private var watchdogForcedFor = 0L
     private var appsBox: LinearLayout? = null
     private var launchersBox: LinearLayout? = null
     private var lastBitmap: Bitmap? = null
@@ -159,6 +167,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         polling = false
         screenGeneration++
+        try { activeScreenConn?.disconnect() } catch (e: Exception) { }
         filePolling = false
         super.onPause()
     }
@@ -359,7 +368,7 @@ class MainActivity : Activity() {
         c.addView(status)
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.5 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.1.6 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -574,7 +583,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.5 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.1.6 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -891,6 +900,18 @@ class MainActivity : Activity() {
             lp.leftMargin = dp(6)
             kbBar.getChildAt(i).layoutParams = lp
         }
+        // Subtle frame-age pill: "● live" / "● 0.8s" / "🔄 Reconnecting…"
+        // so a stall is visible immediately instead of a silent freeze.
+        val age = text("● live", 11f, false, Color.argb(210, 255, 255, 255))
+        age.background = rounded(Color.argb(110, 7, 22, 51), 12)
+        age.setPadding(dp(8), dp(3), dp(8), dp(3))
+        fsAgeView = age
+        val ageLp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        ageLp.gravity = Gravity.BOTTOM or Gravity.START
+        ageLp.leftMargin = dp(8); ageLp.bottomMargin = dp(8)
+        frame.addView(age, ageLp)
+
         fsKbBar = kbBar
         val kbLp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -907,7 +928,7 @@ class MainActivity : Activity() {
         if (!fullscreenActive) return
         fullscreenActive = false
         fsHideRunnable?.let { ui.removeCallbacks(it) }
-        fsView = null; fsToolbar = null; fsKbBar = null; fsOverlay = null; fsHandle = null
+        fsView = null; fsToolbar = null; fsKbBar = null; fsOverlay = null; fsHandle = null; fsAgeView = null
         fsScale = 1f; fsPanX = 0f; fsPanY = 0f
         applyImmersive(false)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -1180,75 +1201,167 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------- live screen polling (~4-8 fps, adaptive) ----------
+    // ---------- live screen polling (anti-freeze, ~10 fps) ----------
+    /**
+     * Single in-flight request on one dedicated thread; decode happens
+     * here (off the UI thread) into RGB_565 to halve GC pressure, the
+     * byte buffer is reused, and the last frame stays on screen during
+     * any stall. Short timeouts + a watchdog (below) mean a dead
+     * connection is detected and replaced within ~2 s instead of the
+     * old 6 s read timeout + up-to-15 s backoff silent freeze. The
+     * phone reports its last frame seq + fetch lag; the PC serves its
+     * capture thread's latest frame (304 when unchanged) and adapts
+     * quality/resolution to the reported lag.
+     */
     private fun startPolling() {
         if (polling || !inControl) return
         polling = true
         val gen = ++screenGeneration
+        lastAliveMs = System.currentTimeMillis()
+        startWatchdog(gen)
         Thread {
             var lastStatusAt = 0L
             var failStreak = 0
+            var lastLagMs = -1L
+            val buffer = ByteArrayOutputStream(256 * 1024)
+            val chunk = ByteArray(64 * 1024)
+            val decodeOpts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
             while (polling && gen == screenGeneration) {
                 if (transferActive) {   // file transfer gets all bandwidth
-                    try { Thread.sleep(700) } catch (e: InterruptedException) { break }
+                    lastAliveMs = System.currentTimeMillis()
+                    try { Thread.sleep(500) } catch (e: InterruptedException) { break }
                     continue
                 }
                 val started = System.currentTimeMillis()
+                var unchanged = false
                 try {
-                    val conn = URL("${base()}/screen.jpg?" +
-                        if (fullscreenActive) "w=1280&q=60" else "w=720&q=55")
+                    val lagParam = if (lastLagMs >= 0) "&lag=$lastLagMs" else ""
+                    val conn = URL("${base()}/screen.jpg?w=1280&q=60" +
+                        "&since=$lastSeq$lagParam")
                         .openConnection() as HttpURLConnection
-                    conn.connectTimeout = 4000; conn.readTimeout = 6000
+                    activeScreenConn = conn
+                    conn.connectTimeout = 2500; conn.readTimeout = 2500
+                    conn.useCaches = false
                     conn.setRequestProperty("Authorization", "Bearer $token")
                     val code = conn.responseCode
-                    if (code == 401) {
-                        val errBody = try {
-                            conn.errorStream?.bufferedReader()?.readText()
-                        } catch (e: Exception) { null }
-                        conn.disconnect()
-                        if (ReconnectLogic.isRevoked(code, errBody)) {
-                            onUnauthorized(code, errBody); break
+                    when {
+                        code == 401 -> {
+                            val errBody = try {
+                                conn.errorStream?.bufferedReader()?.readText()
+                            } catch (e: Exception) { null }
+                            conn.disconnect()
+                            if (ReconnectLogic.isRevoked(code, errBody)) {
+                                onUnauthorized(code, errBody); break
+                            }
+                            // Transient (PC restarting / old build): keep
+                            // the pairing, retry soon, never freeze.
+                            showReconnecting()
+                            failStreak++
+                            try { Thread.sleep(StreamLogic.backoffMs(failStreak)) }
+                            catch (e: InterruptedException) { break }
+                            continue
                         }
-                        // Transient (PC restarting / old build): keep the
-                        // pairing, back off, and keep retrying.
-                        showReconnecting()
-                        failStreak++
-                        try { Thread.sleep(ReconnectLogic.backoffMs(failStreak)) }
-                        catch (e: InterruptedException) { break }
-                        continue
-                    }
-                    if (code == 200) {
-                        failStreak = 0
-                        val bytes = conn.inputStream.use { it.readBytes() }
-                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        if (bmp != null) ui.post {
-                            if (inControl) {
-                                screenView?.setImageBitmap(bmp)
-                                fsView?.setImageBitmap(bmp)
-                                lastBitmap?.recycle(); lastBitmap = bmp
+                        code == 304 -> {
+                            // Screen unchanged: connection is alive, the
+                            // frame on screen is current. No decode, no GC.
+                            unchanged = true
+                            failStreak = 0
+                            lastAliveMs = System.currentTimeMillis()
+                            lastLagMs = lastAliveMs - started
+                            conn.disconnect()
+                        }
+                        code == 200 -> {
+                            buffer.reset()
+                            BufferedInputStream(conn.inputStream).use { input ->
+                                while (true) {
+                                    val n = input.read(chunk)
+                                    if (n < 0) break
+                                    buffer.write(chunk, 0, n)
+                                }
+                            }
+                            val seq = conn.getHeaderField("X-Frame-Seq")
+                                ?.toLongOrNull() ?: 0L
+                            conn.disconnect()
+                            failStreak = 0
+                            lastAliveMs = System.currentTimeMillis()
+                            lastLagMs = lastAliveMs - started
+                            if (StreamLogic.acceptSeq(seq, lastSeq)) {
+                                if (seq > 0) lastSeq = seq
+                                val bytes = buffer.toByteArray()
+                                val bmp = BitmapFactory.decodeByteArray(
+                                    bytes, 0, bytes.size, decodeOpts)
+                                if (bmp != null) {
+                                    lastFrameMs = System.currentTimeMillis()
+                                    ui.post {
+                                        if (inControl && gen == screenGeneration) {
+                                            screenView?.setImageBitmap(bmp)
+                                            fsView?.setImageBitmap(bmp)
+                                            val old = lastBitmap
+                                            lastBitmap = bmp
+                                            if (old != null && old !== bmp) old.recycle()
+                                        } else {
+                                            bmp.recycle()
+                                        }
+                                    }
+                                }
                             }
                         }
+                        else -> {
+                            conn.disconnect()
+                            showReconnecting()
+                            failStreak++
+                            try { Thread.sleep(StreamLogic.backoffMs(failStreak)) }
+                            catch (e: InterruptedException) { break }
+                            continue
+                        }
                     }
-                    conn.disconnect()
                 } catch (e: Exception) {
-                    // Network drop / PC asleep / Wi-Fi reconnect: pairing
-                    // is untouched; retry with backoff until it returns.
-                    ui.post {
-                        if (inControl) statusView?.text =
-                            "🔄 Reconnecting to PC at $host:$port… " +
-                            "pairing is saved, no new code needed"
-                    }
-                    failStreak++
-                    try { Thread.sleep(ReconnectLogic.backoffMs(failStreak)) }
-                    catch (ie: InterruptedException) { break }
-                    continue
+                    // Network drop / PC asleep / watchdog forced the
+                    // socket closed: pairing untouched, retry quickly.
+                    try { activeScreenConn?.disconnect() } catch (x: Exception) { }
+                    if (polling && gen == screenGeneration) {
+                        showReconnecting()
+                        failStreak++
+                        try { Thread.sleep(StreamLogic.backoffMs(failStreak)) }
+                        catch (ie: InterruptedException) { break }
+                        continue
+                    } else break
+                } finally {
+                    activeScreenConn = null
                 }
                 if (started - lastStatusAt > 5000) { lastStatusAt = started; loadStatus() }
                 val elapsed = System.currentTimeMillis() - started
-                val delay = max(30L, 160L - elapsed) // target ~6 fps, never busy-loop
-                try { Thread.sleep(delay) } catch (e: InterruptedException) { break }
+                try { Thread.sleep(StreamLogic.pollDelayMs(elapsed, unchanged)) }
+                catch (e: InterruptedException) { break }
             }
         }.apply { isDaemon = true; name = "wincare-screen" }.start()
+    }
+
+    /**
+     * Watchdog: if no frame response (200/304) for >2 s, say so
+     * ("Reconnecting…") and force the stuck connection closed so the
+     * loop immediately makes a fresh one. Also keeps the subtle
+     * frame-age pill current. Never a silent frozen picture.
+     */
+    private fun startWatchdog(gen: Int) {
+        val tick = object : Runnable {
+            override fun run() {
+                if (!polling || gen != screenGeneration) return
+                val now = System.currentTimeMillis()
+                fsAgeView?.text = StreamLogic.ageLabel(now, lastFrameMs, lastAliveMs)
+                if (StreamLogic.isStalled(now, lastAliveMs) &&
+                    watchdogForcedFor != lastAliveMs) {
+                    watchdogForcedFor = lastAliveMs
+                    if (inControl) statusView?.text =
+                        "🔄 Reconnecting… pairing is saved, no new code needed"
+                    try { activeScreenConn?.disconnect() } catch (e: Exception) { }
+                }
+                ui.postDelayed(this, 500)
+            }
+        }
+        ui.postDelayed(tick, 500)
     }
 
 
@@ -2103,7 +2216,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.1.5", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.1.6", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2205,7 +2318,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.1.5 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.1.6 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }
