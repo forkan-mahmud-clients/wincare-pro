@@ -367,9 +367,9 @@ class GuaranteedListeningTests(unittest.TestCase):
         for n in range(8):
             self.assertIn(f"writer_{n}", state)
 
-    def test_version_is_022(self):
+    def test_version_is_023(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.2.2")
+        self.assertEqual(__version__, "0.2.3")
 
 
 if __name__ == "__main__":

@@ -124,6 +124,7 @@ class MainActivity : Activity() {
     private var fsTrackpad = false          // false = direct touch, true = trackpad
     // Display mode: STRETCH (default, whole PC fills phone) / FIT / CROP
     private var fsMode = FullscreenMath.MODE_STRETCH
+    @Volatile private var qualityMode = QualityLogic.MODE_HD  // 0.2.3 HD default
     private var fsCursorX = 0.5             // PC cursor position (fraction)
     private var fsCursorY = 0.5
     private var statusView: TextView? = null
@@ -171,6 +172,7 @@ class MainActivity : Activity() {
         pcHostname = prefs.getString("pc_hostname", "") ?: ""
         fsTrackpad = prefs.getBoolean("fs_trackpad", false)
         fsMode = prefs.getInt("fs_mode", FullscreenMath.MODE_STRETCH)
+        qualityMode = QualityLogic.modeFromPref(prefs.getString("quality_mode", null))
         if (fsMode !in 0..2) fsMode = FullscreenMath.MODE_STRETCH
         showDesktop()
         startClock()
@@ -426,7 +428,7 @@ class MainActivity : Activity() {
         }
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.2 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.3 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -964,7 +966,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.2 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.3 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -1210,6 +1212,17 @@ class MainActivity : Activity() {
             fsOverlay?.invalidate()
         }
         bar.addView(fitBtn)
+        lateinit var qualityBtn: Button
+        qualityBtn = fsBtn(QualityLogic.label(qualityMode),
+            "Quality: HD (clear) / Auto (weak Wi-Fi)") {
+            qualityMode = QualityLogic.toggled(qualityMode)
+            prefs.edit().putString("quality_mode", qualityMode).apply()
+            qualityBtn.text = QualityLogic.label(qualityMode)
+            qualityBtn.textSize = 13f
+            toast(QualityLogic.toast(qualityMode), true)
+        }
+        qualityBtn.textSize = 13f
+        bar.addView(qualityBtn)
         bar.addView(fsBtn("⋮", "Right-click") {
             clickAt(fsCursorX, fsCursorY, "right") })
         bar.addView(fsBtn("⬆", "Scroll up") { send("/api/scroll", JSONObject().put("d", 1).put("n", 3), "Scroll") })
@@ -1585,7 +1598,7 @@ class MainActivity : Activity() {
     // ---------- live screen polling (anti-freeze, ~10 fps) ----------
     /**
      * Single in-flight request on one dedicated thread; decode happens
-     * here (off the UI thread) into RGB_565 to halve GC pressure, the
+     * here (off the UI thread) into ARGB_8888 (RGB_565 banded), the
      * byte buffer is reused, and the last frame stays on screen during
      * any stall. Short timeouts + a watchdog (below) mean a dead
      * connection is detected and replaced within ~2 s instead of the
@@ -1609,7 +1622,9 @@ class MainActivity : Activity() {
             val buffer = ByteArrayOutputStream(256 * 1024)
             val chunk = ByteArray(64 * 1024)
             val decodeOpts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.RGB_565
+                // ARGB_8888 (0.2.3): RGB_565 banded gradients and
+                // softened text — part of the "blurry now" report.
+                inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             while (polling && gen == screenGeneration) {
                 if (transferActive) {   // file transfer gets all bandwidth
@@ -1622,7 +1637,8 @@ class MainActivity : Activity() {
                 var unchanged = false
                 try {
                     val lagParam = if (lastLagMs >= 0) "&lag=$lastLagMs" else ""
-                    val conn = URL("${base()}/screen.jpg?w=1280&q=60" +
+                    val conn = URL("${base()}/screen.jpg?" +
+                        QualityLogic.query(qualityMode) +
                         "&since=$lastSeq$lagParam")
                         .openConnection() as HttpURLConnection
                     activeScreenConn = conn
@@ -2231,7 +2247,7 @@ class MainActivity : Activity() {
                 }
                 // Oldest-first plain text for copying/sending.
                 logText = (listOf(
-                    "WinCare Pro 0.2.2 connection log — $host:$port" +
+                    "WinCare Pro 0.2.3 connection log — $host:$port" +
                         if (pcHostname.isNotEmpty()) " ($pcHostname)" else "") +
                     lines.reversed()).joinToString("\n")
                 ui.post {
@@ -2721,7 +2737,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.2.2", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.2.3", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2823,7 +2839,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.2.2 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.2.3 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }

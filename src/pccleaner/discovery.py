@@ -27,6 +27,17 @@ DISCOVER_MAGIC = b"WINCARE_DISCOVER v1"
 REPLY_MAGIC = "WINCARE_HERE v1"
 
 
+def _disable_udp_connreset(sock) -> None:
+    """Windows SIO_UDP_CONNRESET off: stop ICMP-unreachable from
+    poisoning later recvfrom calls with WinError 10054."""
+    try:
+        import struct
+        SIO_UDP_CONNRESET = 0x9800000C
+        sock.ioctl(SIO_UDP_CONNRESET, struct.pack("I", 0))
+    except Exception:
+        pass  # non-Windows / unsupported: recv loop also guards
+
+
 def discovery_reply(identity: dict) -> bytes:
     payload = dict(identity)
     payload["magic"] = REPLY_MAGIC
@@ -69,6 +80,11 @@ class DiscoveryResponder:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            except OSError:
+                pass
+            _disable_udp_connreset(sock)
             sock.bind(("0.0.0.0", self.port))
             sock.settimeout(0.5)
         except OSError as exc:
@@ -90,8 +106,17 @@ class DiscoveryResponder:
                 data, addr = sock.recvfrom(2048)
             except socket.timeout:
                 continue
+            except ConnectionResetError:
+                # Windows (WinError 10054): a previous reply went to
+                # a probe socket that had already closed, ICMP port
+                # unreachable comes back and the NEXT recvfrom
+                # raises. That killed the responder on Windows CI
+                # (run 50507352685) — it is not fatal, keep serving.
+                continue
             except OSError:
-                break
+                if self._stop.is_set():
+                    break
+                continue
             if data.strip() != DISCOVER_MAGIC:
                 continue
             try:
@@ -115,22 +140,36 @@ def discover_pc(port: int = 8765, timeout_s: float = 2.0,
                 broadcast_addrs: tuple[str, ...] = ("255.255.255.255",),
                 ) -> dict | None:
     """Client side (tests / diagnostics): broadcast a probe and
-    return the first valid identity reply, or None."""
+    return the first valid identity reply, or None. Probes are
+    re-sent until the deadline (a single UDP packet is easily lost
+    while the responder thread is still starting, especially on
+    Windows), and WinError 10054 resets are survived."""
+    import time as _time
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    deadline = _time.monotonic() + max(0.1, timeout_s)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sock.settimeout(timeout_s)
-        for addr in broadcast_addrs:
+        _disable_udp_connreset(sock)
+        next_probe = 0.0
+        while _time.monotonic() < deadline:
+            now = _time.monotonic()
+            if now >= next_probe:
+                for addr in broadcast_addrs:
+                    try:
+                        sock.sendto(DISCOVER_MAGIC, (addr, int(port)))
+                    except OSError:
+                        pass
+                next_probe = now + 0.3
+            sock.settimeout(max(0.05, min(0.3, deadline - now)))
             try:
-                sock.sendto(DISCOVER_MAGIC, (addr, int(port)))
-            except OSError:
-                pass
-        while True:
-            data, _addr = sock.recvfrom(4096)
+                data, _addr = sock.recvfrom(4096)
+            except (socket.timeout, ConnectionResetError):
+                continue
             reply = parse_discovery_reply(data)
             if reply is not None:
                 return reply
-    except (socket.timeout, OSError):
+        return None
+    except OSError:
         return None
     finally:
         sock.close()

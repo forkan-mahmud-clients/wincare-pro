@@ -702,6 +702,15 @@ def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
         # freeze contributor.
         img = img.resize((width, max(1, int(img.height * width / img.width))),
                          Image.BILINEAR, reducing_gap=2.0)
+        # 0.2.3: downscaling softens text (user: "আগে clear আসতো এখন
+        # ঝাপসা"). A light unsharp mask after resize restores edge
+        # contrast on text/UI at negligible CPU cost.
+        try:
+            from PIL import ImageFilter
+            img = img.filter(ImageFilter.UnsharpMask(
+                radius=1.2, percent=68, threshold=2))
+        except Exception:
+            pass
     thumb = img.resize((160, 90), Image.BILINEAR).convert("L").tobytes()
     if (IS_WINDOWS and desktop is None and prev_thumb is not None
             and max(thumb) <= 8 and max(prev_thumb) > 8):
@@ -717,7 +726,10 @@ def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
         if differing <= len(thumb) * 0.0005:   # <=0.05% of pixels moved
             return None, img.width, img.height, thumb
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=quality)
+    # subsampling=1 (4:2:2) instead of default 4:2:0: coloured text
+    # edges stay crisp instead of bleeding — big perceived-sharpness
+    # win for a desktop screen at a modest size cost.
+    img.save(buf, "JPEG", quality=quality, subsampling=1)
     return buf.getvalue(), img.width, img.height, thumb
 
 
@@ -729,11 +741,31 @@ def grab_jpeg(width: int = 720, quality: int = 55) -> bytes | None:
     return result[0] if result else None
 
 
-# Adaptive stream profiles, sharpest first. The broker starts at
-# 1280/q60 and steps down only when the phone reports high fetch lag,
-# stepping back up when lag stays low — sharp when the LAN/PC can
-# keep up, smooth instead of frozen when they cannot.
-STREAM_PROFILES = ((1280, 60), (1152, 55), (960, 50), (800, 45), (640, 40))
+# Adaptive stream profiles, sharpest first (0.2.3 quality floor).
+# User screenshot: screen went blurry — the old ladder fell to
+# 640/q40 on ordinary lag spikes (install/Chrome busy) and crawled
+# back up (12 good frames + 3 s cooldown per step), so it lived at
+# the bottom. Now HD (default) never goes below 1152/q65 in normal
+# adaptation; 960/800 are EMERGENCY-only (sustained extreme lag),
+# and 640 is gone from HD entirely. Auto keeps a lower floor for
+# weak Wi-Fi but still only touches 640 in a true emergency.
+STREAM_PROFILES_HD = ((1600, 72), (1440, 70), (1280, 68), (1152, 65))
+STREAM_EMERGENCY_HD = ((960, 55), (800, 50))
+STREAM_PROFILES_AUTO = ((1280, 68), (1152, 65), (960, 58), (800, 52))
+STREAM_EMERGENCY_AUTO = ((640, 45),)
+STREAM_PROFILES = STREAM_PROFILES_HD  # back-compat alias (tests/stats)
+
+
+def stream_ladder(mode: str):
+    return (STREAM_PROFILES_AUTO + STREAM_EMERGENCY_AUTO
+            if mode == "auto" else
+            STREAM_PROFILES_HD + STREAM_EMERGENCY_HD)
+
+
+def stream_floor_idx(mode: str) -> int:
+    """Last index normal adaptation may reach; beyond = emergency."""
+    return (len(STREAM_PROFILES_AUTO) - 1 if mode == "auto"
+            else len(STREAM_PROFILES_HD) - 1)
 STREAM_TARGET_PERIOD = 0.10        # capture at most ~10 fps
 STREAM_BUSY_PERIOD = 0.50          # ~2 fps while PC busy installing
 STREAM_DEMAND_TTL = 6.0            # stop capturing when nobody watches
@@ -784,6 +816,8 @@ class FrameBroker:
         self._last_demand_mono = 0.0
         self._max_width = STREAM_PROFILES[0][0]
         self._profile_idx = 0
+        self._quality_mode = "hd"   # 0.2.3: HD default
+        self._extreme_streak = 0
         self._last_adapt_mono = 0.0
         self._good_streak = 0
         self._capture_errors = 0
@@ -824,8 +858,9 @@ class FrameBroker:
             self._thread = None
 
     # -- client side ---------------------------------------------------
-    def request(self, since: int = 0, max_width: int = 1280,
-                lag_ms: float | None = None, wait_s: float = 0.30):
+    def request(self, since: int = 0, max_width: int = 1600,
+                lag_ms: float | None = None, wait_s: float = 0.30,
+                quality_mode: str = "hd"):
         """Latest frame dict, or None if capture is unavailable.
 
         Waits briefly for a frame newer than `since` (so a healthy
@@ -838,6 +873,12 @@ class FrameBroker:
             self._last_demand_mono = time.monotonic()
             if max_width:
                 self._max_width = max(320, min(1920, int(max_width)))
+            mode = "auto" if quality_mode == "auto" else "hd"
+            if mode != self._quality_mode:
+                self._quality_mode = mode
+                self._profile_idx = 0   # new ladder: start sharp
+                self._good_streak = 0
+                self._extreme_streak = 0
             self._adapt(lag_ms)
             while True:
                 stale = (self._state not in (CAPTURE_OK, CAPTURE_BUSY)
@@ -866,7 +907,7 @@ class FrameBroker:
                 "ts_ms": int(self._ts_wall * 1000),
                 "age_ms": age_ms,
                 "changed": self._seq != since,
-                "profile": STREAM_PROFILES[self._profile_idx],
+                "profile": stream_ladder(self._quality_mode)[self._profile_idx],
                 "state": self._state,
                 # Stale = capture is failing and this frame is old:
                 # the HTTP layer answers 503 screen_busy + reason so
@@ -877,25 +918,40 @@ class FrameBroker:
             }
 
     def _adapt(self, lag_ms: float | None) -> None:
-        """Step quality down on high client lag, back up when smooth.
+        """Quality adaptation with a floor (0.2.3).
 
-        Caller holds the condition lock. Hysteresis + cooldowns stop
-        oscillation; a single slow frame never degrades the picture.
+        Down: only on lag >1200 ms, at most one step / 4 s, and
+        NEVER below the mode floor (HD 1152/q65) unless lag is
+        extreme (>2500 ms) sustained across several reports — then
+        emergency steps (960, then 800; Auto may reach 640).
+        Up: fast recovery — lag <600 ms for 4 reports, one step /
+        1.5 s, two steps when lag is very low (<250 ms), so a
+        transient install/Chrome spike no longer leaves the
+        picture blurry for minutes. Caller holds the lock.
         """
         if lag_ms is None:
             return
         now = time.monotonic()
-        if lag_ms > 800:
+        ladder = stream_ladder(self._quality_mode)
+        floor = stream_floor_idx(self._quality_mode)
+        if lag_ms > 2500:
+            self._extreme_streak += 1
+        else:
+            self._extreme_streak = 0
+        if lag_ms > 1200:
             self._good_streak = 0
-            if (self._profile_idx < len(STREAM_PROFILES) - 1
-                    and now - self._last_adapt_mono >= 1.5):
+            limit = (len(ladder) - 1
+                     if self._extreme_streak >= 4 else floor)
+            if (self._profile_idx < limit
+                    and now - self._last_adapt_mono >= 4.0):
                 self._profile_idx += 1
                 self._last_adapt_mono = now
-        elif lag_ms < 300:
+        elif lag_ms < 600:
             self._good_streak += 1
-            if (self._profile_idx > 0 and self._good_streak >= 12
-                    and now - self._last_adapt_mono >= 3.0):
-                self._profile_idx -= 1
+            if (self._profile_idx > 0 and self._good_streak >= 4
+                    and now - self._last_adapt_mono >= 1.5):
+                step = 2 if lag_ms < 250 else 1
+                self._profile_idx = max(0, self._profile_idx - step)
                 self._last_adapt_mono = now
                 self._good_streak = 0
         else:
@@ -904,7 +960,8 @@ class FrameBroker:
     def stats(self) -> dict:
         with self._cond:
             return {"seq": self._seq, "profile_idx": self._profile_idx,
-                    "profile": STREAM_PROFILES[self._profile_idx],
+                    "profile": stream_ladder(self._quality_mode)[self._profile_idx],
+                    "quality_mode": self._quality_mode,
                     "encoded": self._encoded_frames,
                     "skipped_unchanged": self._skipped_unchanged,
                     "capture_errors": self._capture_errors,
@@ -940,6 +997,8 @@ class FrameBroker:
                     int((now - self._last_demand_mono) * 1000)
                     if self._last_demand_mono else None),
                 "reinits": self._reinit_count,
+                "quality_mode": self._quality_mode,
+                "profile": stream_ladder(self._quality_mode)[self._profile_idx],
             }
 
     def _set_state_locked(self, state: str) -> None:
@@ -952,7 +1011,7 @@ class FrameBroker:
 
     # -- capture thread ------------------------------------------------
     def _effective_profile(self):
-        width, quality = STREAM_PROFILES[self._profile_idx]
+        width, quality = stream_ladder(self._quality_mode)[self._profile_idx]
         return min(width, self._max_width), quality
 
     def _check_pc_load_locked(self) -> None:
@@ -1330,12 +1389,15 @@ class RemoteServer:
                         since = max(0, int(q.get("since", ["0"])[0]))
                         lag = float(q["lag"][0]) if "lag" in q else None
                     except ValueError:
-                        w, since, lag = 1280, 0, None
+                        w, since, lag = 1600, 0, None
+                    qmode = ("auto" if q.get("mode", ["hd"])[0] == "auto"
+                             else "hd")
                     # Served from the capture thread's latest frame:
                     # this request never grabs/resizes/encodes, so it
                     # cannot freeze behind a slow capture.
                     frame = outer.broker.request(since=since, max_width=w,
-                                                 lag_ms=lag, wait_s=0.6)
+                                                 lag_ms=lag, wait_s=0.6,
+                                                 quality_mode=qmode)
                     if frame is None or frame["stale"]:
                         # PC is alive (this response proves it) but
                         # the screen cannot be captured right now:
@@ -1359,6 +1421,8 @@ class RemoteServer:
                         "X-Frame-Width": frame["width"],
                         "X-Frame-Height": frame["height"],
                         "X-Capture-State": frame["state"],
+                        "X-Stream-Profile": f"{frame['profile'][0]}x"
+                                            f"q{frame['profile'][1]}",
                     }
                     if not frame["changed"]:
                         return self._send(304, b"", "image/jpeg", headers)

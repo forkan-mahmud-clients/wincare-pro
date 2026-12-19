@@ -68,6 +68,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -150,11 +151,20 @@ def _state_path() -> Path:
 
 
 def read_state() -> dict:
-    try:
-        data = json.loads(_state_path().read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    # Retry briefly: on Windows a concurrent replace/direct-write
+    # can make one read see a partial file; returning {} there let
+    # a writer clobber desired_on/writer keys (CI 50507352685).
+    for attempt in range(6):
+        try:
+            data = json.loads(_state_path().read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            if attempt == 5:
+                return {}
+            time.sleep(0.03 * (attempt + 1))
+    return {}
 
 
 @contextlib.contextmanager
@@ -184,7 +194,7 @@ def _state_lock():
                     fh.write(b"0")
                     fh.flush()
                 fh.seek(0)
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + 30  # writers queue, never clobber
                 while True:
                     try:
                         msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
@@ -217,6 +227,10 @@ def _state_lock():
 
 
 _STATE_WRITE_FAIL_LOGGED = 0.0
+# msvcrt byte locks conflict even between threads of one process and
+# timed-out writers proceeded unlocked and clobbered each other on
+# Windows CI; serialise this process first, then take the file lock.
+_STATE_THREAD_LOCK = threading.RLock()
 
 
 def write_state(**updates) -> dict:
@@ -229,7 +243,7 @@ def write_state(**updates) -> dict:
     merged state is returned and the next heartbeat retries."""
     global _STATE_WRITE_FAIL_LOGGED
     try:
-        with _state_lock():
+        with _STATE_THREAD_LOCK, _state_lock():
             state = read_state()
             state.update(updates)
             ok = atomic_write_text(_state_path(),

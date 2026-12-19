@@ -97,11 +97,23 @@ def atomic_write_text(path, text: str, retries: int = 12) -> bool:
         except OSError:
             pass
     # Fallback: direct write (not atomic, but landed > crashed).
-    for _ in range(3):
+    # Write+fsync a fresh tmp and copy over in one go so readers
+    # rarely see a truncated file (Windows concurrent writers).
+    for _ in range(5):
         try:
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(text)
-            return True
+            tmp2 = path.with_name(
+                f"{path.name}.{os.getpid()}."
+                f"{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+            tmp2.write_text(text, encoding="utf-8")
+            try:
+                os.replace(tmp2, path)
+                return True
+            except OSError:
+                data = tmp2.read_bytes()
+                tmp2.unlink(missing_ok=True)
+                with open(path, "r+b") as fh:
+                    fh.seek(0); fh.write(data); fh.truncate()
+                return True
         except OSError:
             time.sleep(0.05)
     return False
