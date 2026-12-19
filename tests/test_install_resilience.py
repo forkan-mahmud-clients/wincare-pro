@@ -129,7 +129,7 @@ class BrokerStateTests(InstallTestCase):
                 time.sleep(0.05)
             health = broker.health()
             self.assertTrue(health["pc_busy"])
-            self.assertLessEqual(health["target_fps"], 2.1)  # ~2 fps
+            self.assertLessEqual(health["target_fps"], 3.0)  # ~3 fps busy cap (0.2.4)
             self.assertGreater(health["capture_ms"], 350)
             # Requests still return cached frames fast.
             started = time.monotonic()

@@ -1655,8 +1655,8 @@ class MainWindow(QMainWindow):
             "🛡 Administrator mode: —", "muted")
         status_card.layout().addWidget(self.admin_mode_label)
         self.admin_mode_btn = QPushButton(
-            "🛡 Enable Administrator mode (one Windows prompt)")
-        self.admin_mode_btn.setProperty("class", "ghost")
+            "🛡 Enable Administrator mode now (one Windows prompt)")
+        self.admin_mode_btn.setProperty("class", "green")
         self.admin_mode_btn.clicked.connect(self.enable_admin_mode)
         status_card.layout().addWidget(self.admin_mode_btn)
         # Firewall status (0.2.2): PC can look "Connected-ready"
@@ -2021,19 +2021,35 @@ class MainWindow(QMainWindow):
                     "🛡 Administrator mode: Windows only")
                 self.admin_mode_btn.setVisible(False)
             elif self.server.running and self.server.elevated:
+                # ON only ever from the live server report (0.2.4).
                 self.admin_mode_label.setText(
-                    "🛡 Administrator mode: ON — phone touch works "
-                    "inside installer windows too")
+                    "🛡 Administrator mode: ON ✓ (verified) — phone "
+                    "touch works inside installer windows too")
+                self.admin_mode_label.setStyleSheet(
+                    "background:#14532d;color:#ffffff;font-weight:800;"
+                    "padding:10px;border-radius:8px;")
                 self.admin_mode_btn.setVisible(False)
             elif self.server.running:
+                # Red, unmissable: connected but touch blocked in
+                # installer windows (0.2.3 real test). One click
+                # restarts via task/UAC until elevated.
                 self.admin_mode_label.setText(
-                    "🛡 Administrator mode: OFF — touch cannot enter "
-                    "installer/Administrator windows")
+                    "🔴 Administrator mode: OFF — phone touch will "
+                    "NOT work inside installer/Administrator "
+                    "windows. Tap the green button below and accept "
+                    "the one Windows prompt.")
+                self.admin_mode_label.setStyleSheet(
+                    "background:#7f1d1d;color:#ffffff;font-weight:900;"
+                    "font-size:16px;padding:12px;border-radius:8px;")
+                self.admin_mode_btn.setText(
+                    "🛡 Enable Administrator mode now "
+                    "(one Windows prompt)")
                 self.admin_mode_btn.setVisible(True)
             else:
                 self.admin_mode_label.setText(
                     "🛡 Administrator mode: turns on with Mobile "
                     "Control (one Windows prompt, first time only)")
+                self.admin_mode_label.setStyleSheet("")
                 self.admin_mode_btn.setVisible(True)
         if hasattr(self, "firewall_label"):
             import time as _time

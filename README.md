@@ -86,6 +86,21 @@ downloads and uses all features free.
   the current exe (TCP+UDP, Private+Public, LocalSubnet only);
   the phone finds the PC by UDP broadcast with no IP typed
   (pairing screen auto-fills the address, code still required).
+  Guaranteed elevation (0.2.4): Administrator mode is claimed only
+  when the live server itself reports elevated=true. A listening
+  non-elevated server (the silent update fallback) is restarted via
+  the task/UAC helper until elevated, elevation transitions are
+  logged, the installer restore verifies elevation, and if it
+  cannot be achieved the PC shows a red Administrator OFF warning
+  with a one-click Enable button instead of claiming ON.
+  Install-freeze resilience (0.2.4): server/capture run at normal
+  priority (below-normal starved under installer saturation),
+  encode temporarily caps at 960/q55 while the PC is saturated so
+  frames keep flowing (~3 fps) and HD restores itself afterwards,
+  frame age is honest (unchanged screens refresh, stale frames are
+  reported screen_busy instead of frozen-live 304s), and the
+  watchdog restarts a capture with no successful frame for 15 s
+  while the phone watches — resume is automatic.
   No password, no public tunnel, no link file.
 - **Send Files (phone ⇄ PC)** — two-way file transfer when the phone is
   paired: pick any files in the Android app (Send Files icon) and they land
@@ -123,9 +138,9 @@ python3 -m unittest discover -s tests -v
 ## Build
 - Windows: GitHub Actions `windows-latest` runs tests, builds the app with
   PyInstaller (PySide6 GUI), smoke-tests it, and compiles the Inno Setup
-  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.2.3.exe`.
+  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.2.4.exe`.
 - Android: `android/build.sh` (aapt2 → kotlinc → d8 → zipalign →
-  apksigner) → `WinCare Pro Mobile 0.2.3.apk`, release-signed with the
+  apksigner) → `WinCare Pro Mobile 0.2.4.apk`, release-signed with the
   keystore kept outside this public repo. CI compile-checks Android only.
 
 Design: `DESIGN_SPEC.md` + `design/`. Product plan: `PRODUCT_BLUEPRINT.md`.

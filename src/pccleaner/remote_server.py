@@ -767,7 +767,9 @@ def stream_floor_idx(mode: str) -> int:
     return (len(STREAM_PROFILES_AUTO) - 1 if mode == "auto"
             else len(STREAM_PROFILES_HD) - 1)
 STREAM_TARGET_PERIOD = 0.10        # capture at most ~10 fps
-STREAM_BUSY_PERIOD = 0.50          # ~2 fps while PC busy installing
+STREAM_BUSY_PERIOD = 0.35          # ~3 fps while PC busy installing
+STREAM_BUSY_MAX_WIDTH = 960        # cheap encode while saturated
+STREAM_BUSY_QUALITY = 55
 STREAM_DEMAND_TTL = 6.0            # stop capturing when nobody watches
 STREAM_FORCE_ENCODE_AFTER = 1.0    # re-encode at least 1x/s (cursor)
 STREAM_SECURE_RETRY = 0.25         # poll for UAC approval ending
@@ -775,7 +777,7 @@ STREAM_ERROR_RETRY = 0.75          # capture-failure retry pace
 # A frame older than this while capture is failing is "stale": the
 # phone is told screen_busy (with the reason) instead of a 304 that
 # would make a stuck picture look like a live unchanged screen.
-STREAM_STALE_AFTER = 1.0
+STREAM_STALE_AFTER = 2.5
 
 
 class FrameBroker:
@@ -792,9 +794,10 @@ class FrameBroker:
 
     0.1.7 install resilience: capture failures carry reason codes
     (secure_desktop / pc_busy / capture_failed), the capture thread
-    runs below normal priority and slows to ~2 fps while the PC is
-    saturated (installing, antivirus scanning) instead of fighting
-    the installer, and health() reports state without touching
+    runs at NORMAL priority (0.2.4: below-normal starved capture
+    indefinitely under installer saturation — frozen picture),
+    temporarily caps encode at 960/q55 while saturated so frames
+    keep flowing, and health() reports state without touching
     capture so the phone can tell "PC alive, screen busy" from
     "PC gone".
     """
@@ -881,10 +884,7 @@ class FrameBroker:
                 self._extreme_streak = 0
             self._adapt(lag_ms)
             while True:
-                stale = (self._state not in (CAPTURE_OK, CAPTURE_BUSY)
-                         and self._ts_mono
-                         and time.monotonic() - self._ts_mono
-                         > STREAM_STALE_AFTER)
+                stale = self._is_stale_locked(time.monotonic())
                 if self._jpeg is not None and self._seq != since and not stale:
                     break
                 # Stale frame while capture recovers (UAC just
@@ -913,9 +913,25 @@ class FrameBroker:
                 # the HTTP layer answers 503 screen_busy + reason so
                 # the phone shows "PC busy / permission screen"
                 # instead of a frozen picture labelled live.
-                "stale": (self._state not in (CAPTURE_OK, CAPTURE_BUSY)
-                          and age_ms > STREAM_STALE_AFTER * 1000),
+                "stale": self._is_stale_locked(now_mono),
             }
+
+    def _is_stale_locked(self, now: float) -> bool:
+        """Frame too old to call live (0.2.4 install freeze).
+
+        Before, stale required a failure state: a capture thread
+        starved by installer CPU/RAM saturation kept state
+        pc_busy/ok, so the phone got 304s over a frozen picture
+        forever. Now age + no successful capture check for
+        STREAM_STALE_AFTER is stale whatever the state (unchanged
+        screens refresh the timestamp on every successful check,
+        so a genuinely static desktop never goes stale). Caller
+        holds the lock."""
+        if not self._ts_mono:
+            return False
+        last_ok = self._last_success_mono or self._ts_mono
+        return (now - self._ts_mono > STREAM_STALE_AFTER
+                and now - last_ok > STREAM_STALE_AFTER)
 
     def _adapt(self, lag_ms: float | None) -> None:
         """Quality adaptation with a floor (0.2.3).
@@ -999,6 +1015,10 @@ class FrameBroker:
                 "reinits": self._reinit_count,
                 "quality_mode": self._quality_mode,
                 "profile": stream_ladder(self._quality_mode)[self._profile_idx],
+                "effective_profile": self._effective_profile(),
+                "capture_thread_alive": bool(
+                    self._thread and self._thread.is_alive()),
+                "stale": self._is_stale_locked(now),
             }
 
     def _set_state_locked(self, state: str) -> None:
@@ -1012,34 +1032,44 @@ class FrameBroker:
     # -- capture thread ------------------------------------------------
     def _effective_profile(self):
         width, quality = stream_ladder(self._quality_mode)[self._profile_idx]
-        return min(width, self._max_width), quality
+        width = min(width, self._max_width)
+        if self._pc_busy or self._capture_ms_ema > 250:
+            # Installer saturation (0.2.4): temporarily encode
+            # cheap 960/q55 so frames keep flowing on a 3.9 GB PC;
+            # HD profile restores by itself when load drops. This
+            # is a busy cap, not the quality ladder falling.
+            width = min(width, STREAM_BUSY_MAX_WIDTH)
+            quality = min(quality, STREAM_BUSY_QUALITY)
+        return width, quality
 
     def _check_pc_load_locked(self) -> None:
         """Cheap saturation check (≤1 per 2 s, non-blocking psutil):
         an installer + antivirus scan on a 3.9 GB PC pins CPU/RAM;
         capture then slows to ~2 fps instead of competing."""
         now = time.monotonic()
-        if now - self._load_checked_mono < 2.0:
+        if now - self._load_checked_mono < 1.0:
             return
         self._load_checked_mono = now
         busy = False
         if psutil is not None:
             try:
-                busy = (psutil.cpu_percent(interval=None) >= 92
-                        or psutil.virtual_memory().percent >= 93)
+                busy = (psutil.cpu_percent(interval=None) >= 85
+                        or psutil.virtual_memory().percent >= 90)
             except Exception:
                 busy = False
         self._pc_busy = busy
 
     def _run(self) -> None:
         if IS_WINDOWS:
-            # Below-normal priority: during an install the installer
-            # and antivirus get the CPU first; capture yields.
+            # NORMAL priority (0.2.4): below-normal starved capture
+            # indefinitely while an installer + antivirus saturated
+            # the PC — screen froze and never resumed. Capture is
+            # one cheap thread; the installer still gets its CPU.
             try:
                 import ctypes
 
                 kernel32 = ctypes.windll.kernel32
-                kernel32.SetThreadPriority(kernel32.GetCurrentThread(), -1)
+                kernel32.SetThreadPriority(kernel32.GetCurrentThread(), 0)
             except Exception:
                 pass
         while not self._stop.is_set():
@@ -1120,7 +1150,7 @@ class FrameBroker:
                         capture_ms if not self._capture_ms_ema
                         else 0.7 * self._capture_ms_ema + 0.3 * capture_ms)
                     self._check_pc_load_locked()
-                    slow = self._capture_ms_ema > 350 or self._pc_busy
+                    slow = self._capture_ms_ema > 250 or self._pc_busy
                     self._set_state_locked(CAPTURE_BUSY if slow else CAPTURE_OK)
                     # Adaptive pace: ~10 fps normally, down to ~2 fps
                     # while capture itself is slow / PC saturated —
@@ -1131,6 +1161,12 @@ class FrameBroker:
                             min(STREAM_BUSY_PERIOD, elapsed * 1.2)))
                     if jpeg is None:
                         self._skipped_unchanged += 1
+                        # Screen checked just now and unchanged:
+                        # the cached frame IS current. Refresh its
+                        # timestamp so frame age stays honest and a
+                        # static desktop never looks frozen/stale.
+                        self._ts_wall = time.time()
+                        self._ts_mono = now
                     else:
                         self._seq += 1
                         self._jpeg = jpeg

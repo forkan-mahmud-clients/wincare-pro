@@ -113,13 +113,14 @@ class GuaranteedListeningTests(unittest.TestCase):
                 mock.patch.object(self.sp, "verify_listening",
                                   side_effect=lambda p: next(answers)), \
                 mock.patch.object(self.sp, "wait_for_listening",
-                                  side_effect=lambda p, t: next(answers)), \
+                                  side_effect=lambda p, t, **kw: next(answers)), \
                 mock.patch.object(self.sp, "_spawn_detached",
                                   side_effect=fake_spawn):
             ok, how = self.sp.ensure_remote_running(
                 port, elevated_wait_s=0.1, fallback_wait_s=0.1)
         self.assertTrue(ok)
-        self.assertEqual(how, "fallback watchdog")
+        self.assertIn("fallback watchdog", how)
+        self.assertIn("NOT elevated", how)
         self.assertEqual(spawns, ["--remote-watchdog"])
 
     def test_ensure_direct_server_last_resort(self):
@@ -132,7 +133,7 @@ class GuaranteedListeningTests(unittest.TestCase):
                 mock.patch.object(self.sp, "verify_listening",
                                   side_effect=lambda p: next(answers)), \
                 mock.patch.object(self.sp, "wait_for_listening",
-                                  side_effect=lambda p, t: next(answers)), \
+                                  side_effect=lambda p, t, **kw: next(answers)), \
                 mock.patch.object(
                     self.sp, "_spawn_detached",
                     side_effect=lambda m: spawns.append(m) or 4242):
@@ -369,7 +370,7 @@ class GuaranteedListeningTests(unittest.TestCase):
 
     def test_version_is_023(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.2.3")
+        self.assertEqual(__version__, "0.2.4")
 
 
 if __name__ == "__main__":

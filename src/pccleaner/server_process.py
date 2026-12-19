@@ -57,6 +57,19 @@ exe (TCP+UDP, Private+Public, LocalSubnet only — home Wi-Fi is
 often classified Public, which silently blocked the phone), and
 the server answers UDP broadcast discovery so the phone finds the
 PC with no IP at all.
+
+Guaranteed elevation (0.2.4): 0.2.3 connected clear, but the phone
+still said the foreground app runs as Administrator and touch was
+blocked — the server that came back after the update was the
+non-elevated fallback, and every later Turn On / Enable returned
+"already listening" without ever upgrading it, while stale state
+could still claim Administrator mode ON. Now verify_listening can
+REQUIRE elevated=true from the live server, an already-listening
+non-elevated server is restarted via the task/UAC helper until the
+live server reports elevated (connectivity fallback only after
+that, loudly logged), Administrator ON is claimed ONLY from the
+live server status (never stale state), elevation transitions are
+logged, and the installer restore verifies elevation too.
 """
 from __future__ import annotations
 
@@ -867,9 +880,13 @@ def ensure_elevated_watchdog(prompt: bool = True) -> str:
     an existing task, else falls back quietly."""
     if not IS_WINDOWS:
         return "fallback"
-    state = read_state()
-    if state.get("watchdog_elevated") and pid_alive(state.get("watchdog_pid")):
-        return "elevated"
+    # 0.2.4: never trust recorded watchdog_elevated/pid alone —
+    # that state survived the 0.2.3 update while the actual server
+    # was the non-elevated fallback. Always (re)run the task; the
+    # caller verifies elevated=true on the LIVE server. Running an
+    # already-running task is a harmless no-op (IgnoreNew), and an
+    # elevated watchdog that is already up restarts a non-elevated
+    # server elevated by itself (watchdog_decision).
     if task_exists():
         ok, _ = run_elevated_task()
         return "elevated" if ok else "fallback"
@@ -899,7 +916,10 @@ def ensure_elevated_watchdog(prompt: bool = True) -> str:
         log_event("elevated_task_failed",
                   f"elevated helper failed: {detail}")
         return "fallback"
-    return "elevated" if task_exists() else "fallback"
+    if task_exists():
+        run_elevated_task()
+        return "elevated"
+    return "fallback"
 
 
 def register_task_helper(if_wanted: bool = False) -> int:
@@ -929,6 +949,14 @@ def register_task_helper(if_wanted: bool = False) -> int:
                   "starting it instead of overwriting it")
         ensure_firewall_rules(int(state.get("port") or 8765))
         run_elevated_task()
+        if state.get("desired_on"):
+            ok, detail = wait_for_listening(
+                int(state.get("port") or 8765), 10,
+                require_elevated=True)
+            log_event("elevation_verified" if ok else "elevation_failed",
+                      "installer helper (kept task): "
+                      f"elevated listening={ok} {detail}")
+            return 0 if ok else 1
         return 0
     ok, detail = register_elevated_task()
     if not ok:
@@ -937,6 +965,14 @@ def register_task_helper(if_wanted: bool = False) -> int:
     ensure_firewall_rules(int(read_state().get("port") or 8765))
     if read_state().get("desired_on"):
         run_elevated_task()
+        # 0.2.4: registering/starting the task is not proof. Only
+        # the live server reporting elevated=true is.
+        ok, detail = wait_for_listening(
+            int(read_state().get("port") or 8765), 10,
+            require_elevated=True)
+        log_event("elevation_verified" if ok else "elevation_failed",
+                  f"register helper: elevated listening={ok} {detail}")
+        return 0 if ok else 1
     return 0
 
 
@@ -958,18 +994,36 @@ def ensure_remote_helper() -> int:
         # if the owner turned Mobile Control OFF.
         if task_exists():
             run_elevated_task()
-            ok, detail = wait_for_listening(port, 10)
+            ok, detail = wait_for_listening(port, 10,
+                                            require_elevated=True)
             log_event("ensure_remote_result",
-                      f"installer (no owner state): listening={ok} {detail}")
+                      "installer (no owner state): elevated "
+                      f"listening={ok} {detail}")
+            if not ok:
+                log_event("elevation_failed",
+                          "installer restore did not produce an "
+                          "elevated server; GUI must show the red "
+                          "Administrator OFF warning, not claim ON")
             return 0 if ok else 1
         log_event("ensure_remote_skipped",
                   "installer: no owner state and no task; first "
                   "Turn On in the GUI will set everything up")
         return 0
-    ok, detail = ensure_remote_running(port, prompt=False)
+    # Installer runs elevated, so prompt=False can still register
+    # + run the task with no UAC. Elevation is REQUIRED here: a
+    # merely-listening non-elevated fallback is the 0.2.3 bug.
+    ok, detail = ensure_remote_running(port, prompt=False,
+                                       require_elevated=True)
+    verified, vdetail = verify_listening(port, require_elevated=True)
     log_event("ensure_remote_result",
-              f"installer restore: listening={ok} {detail}")
-    return 0 if ok else 1
+              f"installer restore: listening={ok} ({detail}); "
+              f"elevated verified={verified} {vdetail}")
+    if ok and not verified:
+        log_event("elevation_failed",
+                  "installer restore left a NON-elevated server; "
+                  "touch will not enter installer windows until "
+                  "Administrator mode is enabled in the GUI")
+    return 0 if verified else 1
 
 
 def unregister_task_helper() -> int:
@@ -1013,7 +1067,24 @@ def control_status(port: int) -> dict | None:
 
 
 # ------------------------------------------------- guaranteed listening
-def verify_listening(port: int) -> tuple[bool, dict]:
+def _record_elevation(elevated: bool, reason: str) -> None:
+    """Log + persist elevation TRANSITIONS (0.2.4).
+
+    The 0.2.3 failure was silent: fallback server, GUI/phone
+    disagreeing about Administrator mode, nothing in the log
+    saying when elevation was lost. Every change of the live
+    server's elevated flag now lands in the connection log."""
+    prev = read_state().get("server_elevated")
+    if prev is not bool(elevated):
+        log_event("elevation_state_changed",
+                  f"server elevated {prev} -> {bool(elevated)} "
+                  f"({reason})")
+    write_state(server_elevated=bool(elevated),
+                elevation_checked_at=int(time.time()))
+
+
+def verify_listening(port: int,
+                     require_elevated: bool = False) -> tuple[bool, dict]:
     """Is a current-version WinCare server REALLY listening?
 
     Checks, in order: raw TCP connect to 127.0.0.1:port (socket
@@ -1022,8 +1093,17 @@ def verify_listening(port: int) -> tuple[bool, dict]:
     server, current version). "schtasks /run succeeded" or "a
     process exists" proved nothing in the 0.2.1 update failure —
     this does. Returns (ok, detail) where detail explains the
-    exact failure for the connection log."""
-    detail: dict = {"port": int(port)}
+    exact failure for the connection log.
+
+    0.2.4 require_elevated: ok ONLY when the LIVE server reports
+    elevated=true. A listening non-elevated server returns
+    ok=False with detail["listening"]=True and
+    detail["elevated"]=False — connected-but-touch-blocked must
+    never pass as Administrator mode ON (0.2.3: clear screen,
+    toast said foreground app is Administrator, touch dead)."""
+    detail: dict = {"port": int(port), "listening": False,
+                    "elevated": False,
+                    "require_elevated": bool(require_elevated)}
     try:
         with socket.create_connection(("127.0.0.1", int(port)),
                                       timeout=1.0):
@@ -1056,13 +1136,22 @@ def verify_listening(port: int) -> tuple[bool, dict]:
         detail["error"] = (f"old server v{identity.get('version')} "
                            f"still holding port {port} after update")
         return False, detail
+    detail["listening"] = True
+    if require_elevated and not detail["elevated"]:
+        detail["error"] = ("listening but NOT elevated: server "
+                           "reports elevated=false, phone touch "
+                           "cannot enter Administrator/installer "
+                           "windows")
+        return False, detail
     return True, detail
 
 
-def wait_for_listening(port: int, timeout_s: float) -> tuple[bool, dict]:
+def wait_for_listening(port: int, timeout_s: float,
+                       require_elevated: bool = False) -> tuple[bool, dict]:
     deadline = time.monotonic() + timeout_s
     while True:
-        ok, detail = verify_listening(port)
+        ok, detail = verify_listening(
+            port, require_elevated=require_elevated)
         if ok or time.monotonic() >= deadline:
             return ok, detail
         time.sleep(0.25)
@@ -1087,27 +1176,132 @@ def _clear_port_holder(port: int, detail: dict) -> bool:
     return False
 
 
+def _stop_recorded_background(detail: dict | None = None) -> None:
+    """Stop OUR recorded server + watchdog (only pids from state /
+    the live control status). Used before an elevation restart so
+    a non-elevated watchdog cannot respawn a non-elevated server
+    racing the elevated task. Killing an elevated watchdog from
+    the user GUI may be refused — that is fine, it restarts a
+    non-elevated server elevated by itself."""
+    state = read_state()
+    pids = []
+    for pid in ((detail or {}).get("pid"), state.get("server_pid"),
+                state.get("watchdog_pid")):
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            continue
+        if pid > 0 and pid not in pids and pid_alive(pid):
+            pids.append(pid)
+    if not pids:
+        return
+    log_event("background_stopped_for_elevation",
+              f"stopping recorded background pids {pids} before "
+              "Administrator-mode restart")
+    for pid in pids:
+        _kill_pid(pid)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and any(
+            pid_alive(p) for p in pids):
+        time.sleep(0.25)
+
+
+def _try_elevated_route(port: int, prompt: bool,
+                        wait_s: float) -> tuple[bool, dict, str]:
+    """Task/UAC route to an ELEVATED listening server.
+
+    Returns (ok, detail, mode). Two attempts: run the task (an
+    elevated watchdog already up restarts a non-elevated server
+    elevated); if that still leaves a non-elevated server
+    listening, stop the recorded background processes and run
+    the task again — a non-elevated watchdog respawning the
+    server was the silent 0.2.3 fallback. The UAC prompt is
+    shown at most once (second attempt prompt=False)."""
+    mode = ensure_elevated_watchdog(prompt=prompt)
+    if mode != "elevated":
+        return False, {"error": f"Administrator mode {mode}"}, mode
+    ok, detail = wait_for_listening(port, wait_s,
+                                    require_elevated=True)
+    if ok:
+        return True, detail, mode
+    if detail.get("listening") and not detail.get("elevated"):
+        log_event("elevation_upgrade_retry",
+                  "task ran but server still NOT elevated; "
+                  "stopping recorded background processes and "
+                  "restarting via the Administrator task")
+        _stop_recorded_background(detail)
+        mode = ensure_elevated_watchdog(prompt=False)
+        if mode == "elevated":
+            ok, detail = wait_for_listening(
+                port, wait_s, require_elevated=True)
+            return ok, detail, mode
+    return False, detail, mode
+
+
 def ensure_remote_running(port: int, prompt: bool = True,
                           elevated_wait_s: float = 8.0,
-                          fallback_wait_s: float = 10.0) -> tuple[bool, str]:
+                          fallback_wait_s: float = 10.0,
+                          require_elevated: bool | None = None
+                          ) -> tuple[bool, str]:
     """Get a verified listening server, whatever it takes.
 
-    Order: already listening -> elevated task (touch in installer
-    windows) -> direct watchdog spawn -> direct server spawn.
-    Each step is verified with verify_listening; a step that
-    produces no socket falls through IMMEDIATELY with a log line
-    instead of the GUI showing ON over a dead port. Returns
-    (ok, how) where how names the route that worked / last error.
-    """
+    Order: already listening (elevated, when required) ->
+    elevated task (touch in installer windows) -> direct
+    watchdog spawn -> direct server spawn. Each step is verified
+    with verify_listening; a step that produces no socket falls
+    through IMMEDIATELY with a log line instead of the GUI
+    showing ON over a dead port. Returns (ok, how) where how
+    names the route that worked / last error.
+
+    0.2.4: on Windows elevation is required by default. An
+    already-listening NON-elevated server no longer short-
+    circuits Turn On / Enable Administrator mode (the 0.2.3
+    bug): it is restarted via the task/UAC helper until the
+    live server reports elevated=true. Only if that fails do we
+    restore plain connectivity, with how/log/GUI all saying
+    NOT elevated — never a silent fallback, never Admin ON."""
     port = int(port)
+    if require_elevated is None:
+        require_elevated = IS_WINDOWS
     ok, detail = verify_listening(port)
+    was_listening_non_elevated = bool(
+        ok and require_elevated and not detail.get("elevated"))
     if ok:
-        return True, f"already listening (elevated={detail.get('elevated')})"
-    if detail.get("tcp"):
+        _record_elevation(detail.get("elevated"),
+                          "already listening check")
+        if detail.get("elevated") or not require_elevated:
+            return True, (f"already listening "
+                          f"(elevated={detail.get('elevated')})")
+        log_event("elevation_upgrade_needed",
+                  "server listening but NOT elevated; restarting "
+                  "via Administrator task/UAC so touch works in "
+                  "installer windows")
+    elif detail.get("tcp"):
         # Something holds the port but is not a healthy current
         # server: clear our recorded zombie/old version first.
         _clear_port_holder(port, detail)
-    if IS_WINDOWS:
+    if IS_WINDOWS and require_elevated:
+        ok, detail, mode = _try_elevated_route(
+            port, prompt, elevated_wait_s)
+        if ok:
+            _record_elevation(True, "elevated task verified")
+            return True, "elevated task (verified elevated=true)"
+        log_event("elevation_failed",
+                  f"Administrator route did not produce an "
+                  f"elevated server (mode={mode}, "
+                  f"{detail.get('error')}); restoring plain "
+                  "connectivity — GUI must show Administrator "
+                  "OFF warning")
+        if detail.get("tcp") and not detail.get("listening"):
+            _clear_port_holder(port, detail)
+        elif detail.get("listening") or was_listening_non_elevated:
+            # Non-elevated server still up: connectivity already
+            # works, keep it rather than dropping the phone or
+            # spawning a competing watchdog.
+            _record_elevation(False, "elevation route failed")
+            return True, ("already listening but NOT elevated "
+                          "(Administrator mode OFF)")
+    elif IS_WINDOWS:
         mode = ensure_elevated_watchdog(prompt=prompt)
         if mode == "elevated":
             ok, detail = wait_for_listening(port, elevated_wait_s)
@@ -1124,12 +1318,18 @@ def ensure_remote_running(port: int, prompt: bool = True,
                       f"Administrator mode {mode}; starting "
                       "non-elevated background process")
     # Fallback 1: direct watchdog (supervises/restarts the server).
+    # On Windows this is NOT elevated: say so in how + log.
     pid = _spawn_detached("--remote-watchdog")
     write_state(watchdog_pid=pid)
     log_event("watchdog_spawned", f"fallback watchdog pid {pid}")
     ok, detail = wait_for_listening(port, fallback_wait_s)
     if ok:
-        return True, "fallback watchdog"
+        _record_elevation(detail.get("elevated"),
+                          "fallback watchdog")
+        suffix = (" but NOT elevated (Administrator mode OFF)"
+                  if require_elevated
+                  and not detail.get("elevated") else "")
+        return True, f"fallback watchdog{suffix}"
     log_event("fallback_watchdog_no_server",
               f"watchdog pid {pid} produced no socket "
               f"({detail.get('error')}); spawning server directly")
@@ -1141,7 +1341,11 @@ def ensure_remote_running(port: int, prompt: bool = True,
     log_event("server_spawned", f"direct server pid {pid}")
     ok, detail = wait_for_listening(port, fallback_wait_s)
     if ok:
-        return True, "direct server"
+        _record_elevation(detail.get("elevated"), "direct server")
+        suffix = (" but NOT elevated (Administrator mode OFF)"
+                  if require_elevated
+                  and not detail.get("elevated") else "")
+        return True, f"direct server{suffix}"
     return False, detail.get("error") or "server did not start"
 
 
@@ -1190,9 +1394,23 @@ def watchdog_decision(status: dict | None, pid_is_alive: bool,
                 "mode so touch works in installer windows")
     capture = status.get("capture") or {}
     state = capture.get("state")
-    failing_ms = capture.get("failing_for_ms") or 0
+    # 0.2.4 install freeze: capture thread starved/wedged during
+    # installer saturation kept state pc_busy/ok while frame age
+    # grew forever, so the watchdog never acted. No successful
+    # capture for 15 s while the phone watches = restart (secure
+    # desktop exempt: that pause is correct). Restart cooldown/
+    # backoff in the watchdog loop prevents a restart loop.
     demand_age = capture.get("demand_age_ms")
     watching = demand_age is not None and demand_age < 15_000
+    last_ok_age = capture.get("last_success_age_ms")
+    if (watching and state != "secure_desktop"
+            and last_ok_age is not None and last_ok_age >= 15_000):
+        return ("restart",
+                f"no successful capture for {last_ok_age // 1000}s "
+                f"while phone watching (state {state}, frame age "
+                f"{capture.get('frame_age_ms')}ms); capture "
+                "starved/wedged during install")
+    failing_ms = capture.get("failing_for_ms") or 0
     if (watching and state not in ("ok", "pc_busy", "secure_desktop")
             and failing_ms >= CAPTURE_STALE_RESTART_MS):
         return ("restart",
@@ -1202,8 +1420,25 @@ def watchdog_decision(status: dict | None, pid_is_alive: bool,
 
 
 # ------------------------------------------------------------ server role
+def _normal_priority() -> None:
+    """Server process at NORMAL priority (0.2.4): below-normal
+    starved capture/HTTP indefinitely under installer saturation
+    on the 3.9 GB PC — frozen screen that never resumed."""
+    try:
+        if IS_WINDOWS:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetPriorityClass(
+                kernel32.GetCurrentProcess(), 0x20)  # NORMAL
+        else:
+            os.nice(0)
+    except Exception:
+        pass
+
+
 def run_server() -> int:
-    _below_normal_priority()
+    _normal_priority()
     settings = load_settings()
     state = read_state()
     port = int(state.get("port") or settings.get("remote_port", 8765))
@@ -1225,6 +1460,7 @@ def run_server() -> int:
                 port=port, version=__version__, lan_ip=lan_ip(),
                 hostname=_socket.gethostname(), pc_id=pc_id(),
                 server_elevated=is_elevated())
+    _record_elevation(is_elevated(), "server started")
     log_event("server_started",
               f"background process pid {os.getpid()} port {port} "
               f"v{__version__} elevated={is_elevated()}")
@@ -1237,7 +1473,8 @@ def run_server() -> int:
                 # Server heartbeat: GUI/watchdog can tell a live
                 # listening server from a stale recorded pid.
                 write_state(server_seen_at=time.time(),
-                            server_pid=os.getpid())
+                            server_pid=os.getpid(),
+                            server_elevated=is_elevated())
                 last_beat = time.monotonic()
             if not read_state().get("desired_on"):
                 break
@@ -1274,6 +1511,9 @@ def run_watchdog() -> int:
     # and leaving Mobile Control unsupervised forever.
     write_state(watchdog_pid=os.getpid(), watchdog_seen_at=time.time(),
                 watchdog_elevated=is_elevated())
+    log_event("elevation_state_changed",
+              f"watchdog elevated={is_elevated()} "
+              f"pid {os.getpid()}")
     log_event("watchdog_started",
               f"pid {os.getpid()} elevated={is_elevated()}"
               + (" (took over from non-elevated watchdog)"
@@ -1283,11 +1523,14 @@ def run_watchdog() -> int:
     restart_cooldown_until = 0.0
     unresponsive_since = 0.0
     last_seen_write = 0.0
+    last_status_elevated = None
+    last_elevation_attempt = 0.0
     try:
         while True:
             try:
                 if time.monotonic() - last_seen_write > 5:
-                    write_state(watchdog_seen_at=time.time())
+                    write_state(watchdog_seen_at=time.time(),
+                                watchdog_elevated=is_elevated())
                     last_seen_write = time.monotonic()
                 state = read_state()
                 if not state.get("desired_on"):
@@ -1308,6 +1551,31 @@ def run_watchdog() -> int:
                     unresponsive_since = now
                 unresponsive_for = (now - unresponsive_since
                                     if unresponsive_since else 0.0)
+                if status is not None:
+                    status_elevated = bool(status.get("elevated"))
+                    if status_elevated is not last_status_elevated:
+                        log_event(
+                            "elevation_state_changed",
+                            f"watchdog sees server elevated "
+                            f"{last_status_elevated} -> "
+                            f"{status_elevated}")
+                        last_status_elevated = status_elevated
+                    # 0.2.4 self-upgrade: a non-elevated watchdog
+                    # supervising a non-elevated server (update
+                    # fallback) periodically runs the Admin task
+                    # (no prompt — task already registered) so an
+                    # elevated watchdog takes over by itself.
+                    if (IS_WINDOWS and not is_elevated()
+                            and not status_elevated
+                            and time.monotonic()
+                            - last_elevation_attempt > 60):
+                        last_elevation_attempt = time.monotonic()
+                        if task_exists():
+                            log_event(
+                                "elevation_upgrade_attempt",
+                                "non-elevated watchdog running "
+                                "Administrator task for takeover")
+                            run_elevated_task()
                 action, reason = watchdog_decision(
                     status, pid_alive(state.get("server_pid")),
                     unresponsive_for, self_elevated=is_elevated())
@@ -1424,11 +1692,22 @@ class RemoteController:
 
     @property
     def elevated(self) -> bool:
-        """Is the running server in Administrator mode?"""
+        """Is the running server in Administrator mode?
+
+        0.2.4: ONLY the live server's own report counts. The old
+        stale-state fallback let the GUI claim Administrator ON
+        after an update while the actual server was the
+        non-elevated fallback and touch was blocked."""
         data = control_status(self.port)
-        if data is not None:
-            return bool(data.get("elevated"))
-        return bool(read_state().get("server_elevated"))
+        return bool(data and data.get("elevated"))
+
+    def elevation_status(self) -> dict:
+        """{running, elevated, expected} from the live server."""
+        ok, detail = verify_listening(self.port)
+        return {"running": ok,
+                "elevated": bool(ok and detail.get("elevated")),
+                "expected": IS_WINDOWS,
+                "detail": detail}
 
     def start(self, prompt_elevated: bool = True) -> None:
         """Turn On = guaranteed listening socket, or a clear error.
@@ -1446,12 +1725,19 @@ class RemoteController:
                     owner_data_dir=str(data_dir()))
         set_login_autostart(True)
         ok, how = ensure_remote_running(
-            self.port, prompt=prompt_elevated)
+            self.port, prompt=prompt_elevated,
+            require_elevated=IS_WINDOWS)
+        # Claim Administrator mode only from the live server.
         self.elevated_mode = "elevated" if self.elevated else "fallback"
         if ok:
             log_event("mobile_control_on",
                       f"verified listening on port {self.port} via {how}; "
                       f"elevated={self.elevated}")
+            if IS_WINDOWS and not self.elevated:
+                log_event("elevation_failed",
+                          "Mobile Control ON but server NOT "
+                          "elevated; GUI shows red Administrator "
+                          "OFF warning with Enable button")
             return
         log_event("mobile_control_start_failed",
                   f"no listening socket on port {self.port}: {how}")
