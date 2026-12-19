@@ -66,5 +66,110 @@ fun main() {
     check(FullscreenMath.panForTap(900f, 1000, 2.5f) < 0f) { "pan right tap moves left" }
     passed++
 
+    // ---- 0.1.4 touch accuracy: concrete phone/PC numbers ----
+    // Phone landscape 2400x1080, streamed image 1280x720 (PC 1920x1080).
+    // FIT_CENTER: scale 1.5, displayed 1920x1080, letterbox ox=240, oy=0.
+    fun fracNear(actual: Pair<Double, Double>?, ex: Double, ey: Double, what: String) {
+        check(actual != null && abs(actual.first - ex) < 0.001 &&
+            abs(actual.second - ey) < 0.001) { "$what = $actual, expected ($ex,$ey)" }
+        passed++
+    }
+    fracNear(FullscreenMath.touchFraction(1200f, 540f, 2400, 1080, 1280, 720, 1f, 0f, 0f),
+        0.5, 0.5, "phone centre -> PC centre")
+    fracNear(FullscreenMath.touchFraction(240f, 0f, 2400, 1080, 1280, 720, 1f, 0f, 0f),
+        0.0, 0.0, "image top-left corner")
+    fracNear(FullscreenMath.touchFraction(2160f, 1080f, 2400, 1080, 1280, 720, 1f, 0f, 0f),
+        1.0, 1.0, "image bottom-right corner")
+    // Browser tab-close X on a 1920x1080 PC at ~(1850, 25):
+    // fraction (0.96354, 0.02315) -> touch (240+0.96354*1920, 25) = (2090, 25).
+    val tab = FullscreenMath.touchFraction(2090f, 25f, 2400, 1080, 1280, 720, 1f, 0f, 0f)
+    fracNear(tab, 1850.0 / 1920, 25.0 / 1080, "tab-close X touch -> PC fraction")
+    check(tab != null && abs(tab.first * 1919 - 1849) < 2 &&
+        abs(tab.second * 1079 - 25) < 2) { "tab-close X PC px = $tab" }
+    passed++
+    // Letterbox bar touch clamps to the edge, never outside.
+    fracNear(FullscreenMath.touchFraction(60f, 540f, 2400, 1080, 1280, 720, 1f, 0f, 0f),
+        0.0, 0.5, "left letterbox bar clamps")
+
+    // Zoom 2.5 with pan: forward then inverse must round-trip exactly.
+    // Centre point: local (1200,540), pan (-300,100) -> touch (900,640).
+    fracNear(FullscreenMath.touchFraction(900f, 640f, 2400, 1080, 1280, 720, 2.5f, -300f, 100f),
+        0.5, 0.5, "zoomed centre with pan")
+    // Point (0.75, 0.25): local (1680,270), pan (-600,200) -> touch (1800,65).
+    fracNear(FullscreenMath.touchFraction(1800f, 65f, 2400, 1080, 1280, 720, 2.5f, -600f, 200f),
+        0.75, 0.25, "zoomed 3/4 point with pan")
+    // Tab-close X zoomed: panForTap-style pan (-1500, 600) keeps it on screen.
+    val tabTouch = FullscreenMath.forwardPoint(1850.0 / 1920, 25.0 / 1080,
+        2400, 1080, 1280, 720, 2.5f, -1500f, 600f)
+    check(tabTouch != null) { "tab forward null" }; passed++
+    fracNear(FullscreenMath.touchFraction(tabTouch!!.first, tabTouch.second,
+        2400, 1080, 1280, 720, 2.5f, -1500f, 600f),
+        1850.0 / 1920, 25.0 / 1080, "zoomed tab-close X round-trip")
+    // Corners round-trip at zoom 2.5, pan (400,-200).
+    for ((fx, fy) in listOf(0.0 to 0.0, 1.0 to 1.0, 0.0 to 1.0, 1.0 to 0.0)) {
+        val t = FullscreenMath.forwardPoint(fx, fy, 2400, 1080, 1280, 720, 2.5f, 400f, -200f)!!
+        fracNear(FullscreenMath.touchFraction(t.first, t.second,
+            2400, 1080, 1280, 720, 2.5f, 400f, -200f), fx, fy, "corner round-trip $fx,$fy")
+    }
+    // Different PC aspect (1366x768 image 1280x720 same aspect; 4:3 PC):
+    // image 1024x768 in 2400x1080: s=1.40625, dw=1440, ox=480, dh=1080.
+    fracNear(FullscreenMath.touchFraction(1200f, 540f, 2400, 1080, 1024, 768, 1f, 0f, 0f),
+        0.5, 0.5, "4:3 PC centre")
+    fracNear(FullscreenMath.touchFraction(480f, 0f, 2400, 1080, 1024, 768, 1f, 0f, 0f),
+        0.0, 0.0, "4:3 PC top-left")
+
+    // Gesture rules: normal tap never right-clicks; drift cancels hold.
+    check(FullscreenMath.isTap(120, 5f, 36f)) { "quick tap" }; passed++
+    check(FullscreenMath.isTap(550, 5f, 36f)) { "slow tap still a tap, not right-click" }; passed++
+    check(!FullscreenMath.isTap(650, 5f, 36f)) { "held 650ms is not a tap" }; passed++
+    check(!FullscreenMath.isTap(120, 80f, 36f)) { "moved finger is not a tap" }; passed++
+    check(FullscreenMath.shouldLongPress(600, 5f, 36f)) { "still hold = right-click" }; passed++
+    check(!FullscreenMath.shouldLongPress(599, 5f, 36f)) { "599ms no right-click" }; passed++
+    check(!FullscreenMath.shouldLongPress(900, 80f, 36f)) { "drift cancels right-click" }; passed++
+
+    // Trackpad: 192px finger move at 1x on 1920px-wide image, gain 1.6
+    // -> +0.16 fraction; clamped at edges; slower (finer) when zoomed.
+    val tp = FullscreenMath.trackpadMove(0.5, 0.5, 192f, -108f, 2400, 1080, 1280, 720, 1f)
+    check(abs(tp.first - 0.66) < 0.001 && abs(tp.second - 0.34) < 0.001) {
+        "trackpad move = $tp" }; passed++
+    val tpEdge = FullscreenMath.trackpadMove(0.99, 0.01, 500f, -500f, 2400, 1080, 1280, 720, 1f)
+    check(tpEdge.first == 1.0 && tpEdge.second == 0.0) { "trackpad clamp = $tpEdge" }; passed++
+    val tpZoom = FullscreenMath.trackpadMove(0.5, 0.5, 192f, 0f, 2400, 1080, 1280, 720, 2.5f)
+    check(abs(tpZoom.first - (0.5 + 0.16 / 2.5)) < 0.001) { "trackpad zoom fine = $tpZoom" }
+    passed++
+
+    // Natural scroll steps + fling momentum.
+    val ss1 = FullscreenMath.scrollSteps(90f, 28f)
+    check(ss1.first == 3 && abs(ss1.second - 6f) < 0.01f) { "scroll steps down = $ss1" }; passed++
+    val ss2 = FullscreenMath.scrollSteps(-60f, 28f)
+    check(ss2.first == -2 && abs(ss2.second + 4f) < 0.01f) { "scroll steps up = $ss2" }; passed++
+    check(FullscreenMath.scrollSteps(10f, 28f).first == 0) { "small drag no scroll yet" }; passed++
+    var v = 2f; var frames = 0
+    while (v != 0f && frames < 500) { v = FullscreenMath.flingDecay(v); frames++ }
+    check(v == 0f && frames in 20..80) { "fling decays to stop in $frames frames" }; passed++
+    check(FullscreenMath.flingDecay(0.04f) == 0f) { "tiny fling stops" }; passed++
+
+    // Crop-fill (edge-to-edge, no black bars): phone 2400x1080, image
+    // 1280x720 -> s=max(1.875,1.5)=1.875, displayed 2400x1350, oy=-135.
+    fracNear(FullscreenMath.touchFraction(1200f, 540f, 2400, 1080, 1280, 720, 1f, 0f, 0f, true),
+        0.5, 0.5, "fill centre")
+    fracNear(FullscreenMath.touchFraction(0f, 540f, 2400, 1080, 1280, 720, 1f, 0f, 0f, true),
+        0.0, 0.5, "fill left edge = PC left edge")
+    fracNear(FullscreenMath.touchFraction(2400f, 540f, 2400, 1080, 1280, 720, 1f, 0f, 0f, true),
+        1.0, 0.5, "fill right edge = PC right edge")
+    fracNear(FullscreenMath.touchFraction(1200f, 0f, 2400, 1080, 1280, 720, 1f, 0f, 0f, true),
+        0.5, 0.1, "fill top edge = PC y 0.1 (cropped)")
+    fracNear(FullscreenMath.touchFraction(1200f, 1080f, 2400, 1080, 1280, 720, 1f, 0f, 0f, true),
+        0.5, 0.9, "fill bottom edge = PC y 0.9 (cropped)")
+    // Fill + zoom 2.5 + pan round-trip.
+    for ((fx, fy) in listOf(0.5 to 0.5, 0.9 to 0.15, 0.1 to 0.85)) {
+        val t = FullscreenMath.forwardPoint(fx, fy, 2400, 1080, 1280, 720, 2.5f, -400f, 150f, true)!!
+        fracNear(FullscreenMath.touchFraction(t.first, t.second,
+            2400, 1080, 1280, 720, 2.5f, -400f, 150f, true), fx, fy, "fill zoom round-trip $fx,$fy")
+    }
+    // Fill trackpad uses cropped displayed width (2400): 240px -> +0.16.
+    val tpFill = FullscreenMath.trackpadMove(0.5, 0.5, 240f, 0f, 2400, 1080, 1280, 720, 1f, true)
+    check(abs(tpFill.first - 0.66) < 0.001) { "trackpad fill = $tpFill" }; passed++
+
     println("FullscreenMathTest: $passed passed")
 }

@@ -107,11 +107,17 @@ class MainActivity : Activity() {
     private var fullscreenActive = false
     private var fsView: ImageView? = null
     private var fsToolbar: LinearLayout? = null
+    private var fsHandle: Button? = null
     private var fsKbBar: LinearLayout? = null
     private var fsScale = 1f
     private var fsPanX = 0f
     private var fsPanY = 0f
     private var fsHideRunnable: Runnable? = null
+    private var fsOverlay: TouchOverlayView? = null
+    private var fsTrackpad = false          // false = direct touch, true = trackpad
+    private var fsFill = true               // true = crop-fill edge-to-edge, false = fit
+    private var fsCursorX = 0.5             // PC cursor position (fraction)
+    private var fsCursorY = 0.5
     private var statusView: TextView? = null
     private var appsBox: LinearLayout? = null
     private var launchersBox: LinearLayout? = null
@@ -136,6 +142,8 @@ class MainActivity : Activity() {
         (HostParser.parse(host, port.toString()) as? HostParser.Result.Ok)
             ?.parsed?.let { host = it.host; port = it.port }
         token = prefs.getString("token", "") ?: ""
+        fsTrackpad = prefs.getBoolean("fs_trackpad", false)
+        fsFill = prefs.getBoolean("fs_fill", true)
         showDesktop()
         startClock()
     }
@@ -349,7 +357,7 @@ class MainActivity : Activity() {
         c.addView(status)
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.3 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.1.4 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -434,7 +442,7 @@ class MainActivity : Activity() {
         // Live screen
         val screenCard = card()
         screenCard.addView(text("PC Screen", 17f, true))
-        screenCard.addView(text("Tap screen for full screen · Long-press = right-click · Drag = drag · Two fingers = scroll",
+        screenCard.addView(text("Tap screen for full screen · Tap = click · Drag = scroll · Hold = right-click",
             12f, false, MUTED), lp(top = 2, bottom = 8))
         val iv = ImageView(this)
         iv.scaleType = ImageView.ScaleType.FIT_CENTER
@@ -446,7 +454,7 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, screenH))
         screenView = iv
         lastBitmap?.let { iv.setImageBitmap(it) }
-        attachTouch(iv, fullscreen = false)
+        attachTouch(iv, iv, fullscreen = false)
         screenCard.addView(button("⛶ Full Screen", GREEN) { openFullscreen() }, lp(top = 10))
         screenCard.addView(row(
             button("🖱 Right-click", CARD2) {
@@ -544,7 +552,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.3 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.1.4 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -569,8 +577,67 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /**
+     * Transparent touch layer above the (scaled) fullscreen ImageView.
+     * It is never transformed itself, so touch coordinates arrive in plain
+     * screen space and FullscreenMath undoes zoom/pan exactly once.
+     * Also draws the tap ripple and the PC cursor indicator.
+     */
+    inner class TouchOverlayView : View(this@MainActivity) {
+        private var rippleX = -1f; private var rippleY = -1f
+        private var rippleAt = 0L; private var rippleColor = GREEN
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        fun showRipple(x: Float, y: Float, color: Int = GREEN) {
+            rippleX = x; rippleY = y; rippleColor = color
+            rippleAt = System.currentTimeMillis()
+            invalidate()
+            postDelayed({ invalidate() }, 90)
+            postDelayed({ invalidate() }, 200)
+            postDelayed({ invalidate() }, 340)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            // Cursor indicator: ring + crosshair at the PC cursor position.
+            val iv = fsView
+            val d = iv?.drawable
+            if (iv != null && d != null && width > 0) {
+                FullscreenMath.forwardPoint(fsCursorX, fsCursorY, width, height,
+                    d.intrinsicWidth, d.intrinsicHeight, fsScale, fsPanX, fsPanY, fsFill)
+                    ?.let { (cx, cy) ->
+                        paint.style = Paint.Style.STROKE
+                        paint.strokeWidth = dp(2).toFloat()
+                        paint.color = Color.WHITE
+                        canvas.drawCircle(cx, cy, dp(13).toFloat(), paint)
+                        paint.color = GREEN
+                        canvas.drawCircle(cx, cy, dp(4).toFloat(), paint)
+                        val r = dp(19).toFloat()
+                        canvas.drawLine(cx - r, cy, cx - dp(15), cy, paint)
+                        canvas.drawLine(cx + dp(15), cy, cx + r, cy, paint)
+                        canvas.drawLine(cx, cy - r, cx, cy - dp(15), paint)
+                        canvas.drawLine(cx, cy + dp(15), cx, cy + r, paint)
+                    }
+            }
+            // Tap ripple: expanding fading ring where the click landed.
+            val age = System.currentTimeMillis() - rippleAt
+            if (rippleX >= 0 && age in 0..340) {
+                val t = age / 340f
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = dp(3).toFloat()
+                paint.color = rippleColor
+                paint.alpha = (255 * (1f - t)).toInt()
+                canvas.drawCircle(rippleX, rippleY, dp(10) + dp(26) * t, paint)
+                paint.alpha = 255
+                paint.style = Paint.Style.FILL
+                canvas.drawCircle(rippleX, rippleY, dp(4).toFloat(), paint)
+            }
+        }
+    }
+
     // ---------- fullscreen PC-screen viewer ----------
     private fun applyFsTransform() {
+        fsOverlay?.invalidate()
         val iv = fsView ?: return
         fsScale = FullscreenMath.clampScale(fsScale)
         fsPanX = FullscreenMath.clampPan(fsPanX, iv.width, fsScale)
@@ -579,15 +646,26 @@ class MainActivity : Activity() {
         iv.translationX = fsPanX; iv.translationY = fsPanY
     }
 
-    private fun showFsToolbar() {
+    /** Expand the side strip; it collapses back to the single edge
+     *  handle after [delayMs] so the PC screen stays completely clean. */
+    private fun showFsToolbar(delayMs: Long = 3500) {
         fsToolbar?.visibility = View.VISIBLE
+        fsHandle?.visibility = View.GONE
         fsHideRunnable?.let { ui.removeCallbacks(it) }
         val r = Runnable {
-            if (fullscreenActive && fsKbBar?.visibility != View.VISIBLE)
+            if (fullscreenActive && fsKbBar?.visibility != View.VISIBLE) {
                 fsToolbar?.visibility = View.GONE
+                fsHandle?.visibility = View.VISIBLE
+            }
         }
         fsHideRunnable = r
-        ui.postDelayed(r, 3500)
+        ui.postDelayed(r, delayMs)
+    }
+
+    private fun collapseFsToolbar() {
+        fsHideRunnable?.let { ui.removeCallbacks(it) }
+        fsToolbar?.visibility = View.GONE
+        if (fullscreenActive) fsHandle?.visibility = View.VISIBLE
     }
 
     private fun applyImmersive(on: Boolean) {
@@ -620,25 +698,42 @@ class MainActivity : Activity() {
         val frame = FrameLayout(this)
         frame.setBackgroundColor(Color.BLACK)
         val iv = ImageView(this)
-        iv.scaleType = ImageView.ScaleType.FIT_CENTER
+        iv.scaleType = if (fsFill) ImageView.ScaleType.CENTER_CROP
+            else ImageView.ScaleType.FIT_CENTER
         iv.setBackgroundColor(Color.BLACK)
         iv.contentDescription = "Live PC screen, full screen"
         lastBitmap?.let { iv.setImageBitmap(it) }
         fsView = iv
-        attachTouch(iv, fullscreen = true)
         frame.addView(iv, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        // Untransformed touch layer above the image (see TouchOverlayView).
+        val overlay = TouchOverlayView()
+        fsOverlay = overlay
+        attachTouch(overlay, iv, fullscreen = true)
+        frame.addView(overlay, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // Floating minimal toolbar (auto-hides, reappears on touch).
-        val bar = LinearLayout(this); bar.orientation = LinearLayout.HORIZONTAL
-        bar.background = rounded(Color.argb(200, 7, 22, 51), 14)
-        bar.setPadding(dp(6), dp(4), dp(6), dp(4))
-        fun fsBtn(label: String, action: () -> Unit): Button {
-            val b = button(label, CARD2) { action(); showFsToolbar() }
-            b.textSize = 15f
+        // Side strip on the right edge: compact icon-only round buttons,
+        // semi-transparent, never covering the top of the PC screen
+        // (browser tabs stay visible/tappable). Default state is ONE
+        // small floating handle button; tap it to expand, it collapses
+        // back automatically after use.
+        val bar = LinearLayout(this); bar.orientation = LinearLayout.VERTICAL
+        bar.background = rounded(Color.argb(150, 7, 22, 51), 26)
+        bar.setPadding(dp(5), dp(6), dp(5), dp(6))
+        bar.visibility = View.GONE
+        fun fsBtn(label: String, desc: String, action: () -> Unit): Button {
+            val b = button(label, Color.argb(190, 22, 48, 122)) {
+                action(); showFsToolbar(1400)  // collapse back after use
+            }
+            b.textSize = 17f
+            b.contentDescription = desc
+            b.background = rounded(Color.argb(190, 22, 48, 122), 22)
+            b.setPadding(0, 0, 0, 0)
+            b.layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             return b
         }
-        bar.addView(fsBtn("⌨") {
+        bar.addView(fsBtn("⌨", "Keyboard") {
             val kb = fsKbBar
             if (kb != null) {
                 kb.visibility = if (kb.visibility == View.VISIBLE) View.GONE else View.VISIBLE
@@ -650,26 +745,80 @@ class MainActivity : Activity() {
                 }
             }
         })
-        bar.addView(fsBtn("🖱 Right") {
-            send("/api/click", JSONObject().put("button", "right").put("double", false), "Right-click") })
-        bar.addView(fsBtn("⬆") { send("/api/scroll", JSONObject().put("d", 1).put("n", 3), "Scroll") })
-        bar.addView(fsBtn("⬇") { send("/api/scroll", JSONObject().put("d", -1).put("n", 3), "Scroll") })
-        val exitBtn = button("✕ Exit", RED) { closeFullscreen() }
-        exitBtn.textSize = 15f
+        lateinit var modeBtn: Button
+        modeBtn = fsBtn(if (fsTrackpad) "🖱" else "👆", "Mouse mode: direct or trackpad") {
+            fsTrackpad = !fsTrackpad
+            prefs.edit().putBoolean("fs_trackpad", fsTrackpad).apply()
+            modeBtn.text = if (fsTrackpad) "🖱" else "👆"
+            toast(if (fsTrackpad)
+                "Trackpad: drag moves cursor · tap = click at cursor"
+            else "Direct: tap where you want to click", true)
+            fsOverlay?.invalidate()
+        }
+        bar.addView(modeBtn)
+        bar.addView(fsBtn("🔍", "Zoom in/out") {
+            fsScale = FullscreenMath.toggledScale(fsScale)
+            if (FullscreenMath.isZoomed(fsScale)) {
+                // Zoom toward the cursor so the point of interest stays visible.
+                val d = iv.drawable
+                val p = if (d != null) FullscreenMath.forwardPoint(fsCursorX, fsCursorY,
+                    iv.width, iv.height, d.intrinsicWidth, d.intrinsicHeight, 1f, 0f, 0f, fsFill)
+                else null
+                fsPanX = FullscreenMath.panForTap(p?.first ?: iv.width / 2f, iv.width, fsScale)
+                fsPanY = FullscreenMath.panForTap(p?.second ?: iv.height / 2f, iv.height, fsScale)
+            } else { fsPanX = 0f; fsPanY = 0f }
+            applyFsTransform()
+        })
+        lateinit var fitBtn: Button
+        fitBtn = fsBtn(if (fsFill) "▣" else "⛶", "Fill screen / fit whole PC screen") {
+            fsFill = !fsFill
+            prefs.edit().putBoolean("fs_fill", fsFill).apply()
+            fitBtn.text = if (fsFill) "▣" else "⛶"
+            iv.scaleType = if (fsFill) ImageView.ScaleType.CENTER_CROP
+                else ImageView.ScaleType.FIT_CENTER
+            toast(if (fsFill) "Fill: PC screen covers whole phone (edges cropped)"
+                else "Fit: whole PC screen visible", true)
+            fsOverlay?.invalidate()
+        }
+        bar.addView(fitBtn)
+        bar.addView(fsBtn("⋮", "Right-click") {
+            clickAt(fsCursorX, fsCursorY, "right") })
+        bar.addView(fsBtn("⬆", "Scroll up") { send("/api/scroll", JSONObject().put("d", 1).put("n", 3), "Scroll") })
+        bar.addView(fsBtn("⬇", "Scroll down") { send("/api/scroll", JSONObject().put("d", -1).put("n", 3), "Scroll") })
+        val exitBtn = button("✕", RED) { closeFullscreen() }
+        exitBtn.textSize = 17f
+        exitBtn.contentDescription = "Exit full screen"
+        exitBtn.background = rounded(Color.argb(210, 220, 38, 38), 22)
+        exitBtn.setPadding(0, 0, 0, 0)
+        exitBtn.layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
         bar.addView(exitBtn)
         for (i in 0 until bar.childCount) {
             val lp = bar.getChildAt(i).layoutParams as? LinearLayout.LayoutParams
-                ?: LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            if (i > 0) lp.leftMargin = dp(6)
+                ?: LinearLayout.LayoutParams(dp(44), dp(44))
+            if (i > 0) lp.topMargin = dp(6)
             bar.getChildAt(i).layoutParams = lp
         }
         fsToolbar = bar
         val barLp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        barLp.gravity = Gravity.TOP or Gravity.END
-        barLp.topMargin = dp(10); barLp.rightMargin = dp(10)
+        barLp.gravity = Gravity.CENTER_VERTICAL or Gravity.END
+        barLp.rightMargin = dp(6)
         frame.addView(bar, barLp)
+
+        // The one small floating handle (default state, AnyDesk-style).
+        val handle = button("🛡", Color.argb(170, 22, 48, 122)) {
+            if (fsToolbar?.visibility == View.VISIBLE) collapseFsToolbar()
+            else showFsToolbar()
+        }
+        handle.textSize = 18f
+        handle.contentDescription = "Show controls"
+        handle.background = rounded(Color.argb(170, 22, 48, 122), 24)
+        handle.setPadding(0, 0, 0, 0)
+        fsHandle = handle
+        val handleLp = FrameLayout.LayoutParams(dp(48), dp(48))
+        handleLp.gravity = Gravity.CENTER_VERTICAL or Gravity.END
+        handleLp.rightMargin = dp(6)
+        frame.addView(handle, handleLp)
 
         // Keyboard overlay: type without leaving fullscreen.
         val kbBar = LinearLayout(this); kbBar.orientation = LinearLayout.HORIZONTAL
@@ -694,7 +843,7 @@ class MainActivity : Activity() {
             kbBar.visibility = View.GONE
             (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
                 ?.hideSoftInputFromWindow(typeField.windowToken, 0)
-            showFsToolbar()
+            collapseFsToolbar()
         })
         for (i in 1 until kbBar.childCount) {
             val lp = kbBar.getChildAt(i).layoutParams as? LinearLayout.LayoutParams
@@ -711,15 +860,15 @@ class MainActivity : Activity() {
         frame.addView(kbBar, kbLp)
 
         setContentView(frame)
-        showFsToolbar()
-        toast("Full screen · tap = click · pinch = zoom · double-tap = zoom in/out", true)
+        toast(if (fsTrackpad) "Full screen · drag = move cursor · tap = click · hold = right-click"
+            else "Full screen · tap = click · drag = scroll · hold = right-click · pinch = zoom", true)
     }
 
     private fun closeFullscreen() {
         if (!fullscreenActive) return
         fullscreenActive = false
         fsHideRunnable?.let { ui.removeCallbacks(it) }
-        fsView = null; fsToolbar = null; fsKbBar = null
+        fsView = null; fsToolbar = null; fsKbBar = null; fsOverlay = null; fsHandle = null
         fsScale = 1f; fsPanX = 0f; fsPanY = 0f
         applyImmersive(false)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -730,7 +879,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         when {
             fullscreenActive && fsKbBar?.visibility == View.VISIBLE -> {
-                fsKbBar?.visibility = View.GONE; showFsToolbar()
+                fsKbBar?.visibility = View.GONE; collapseFsToolbar()
             }
             fullscreenActive -> closeFullscreen()
             else -> super.onBackPressed()
@@ -740,31 +889,39 @@ class MainActivity : Activity() {
     // ---------- touch gestures on the live screen ----------
     /**
      * Card preview ([fullscreen] = false): quick tap opens the fullscreen
-     * viewer; long-press/drag/two-finger scroll still control the PC.
-     * Fullscreen: tap = click (double-tap toggles zoom instead), long-press =
-     * right-click, drag = PC drag (pan when zoomed), two fingers = scroll,
-     * pinch = zoom.
+     * viewer; hold/drag/two-finger scroll still control the PC.
+     * Fullscreen direct: tap = immediate click where touched, drag =
+     * natural scroll with momentum (pan when zoomed), hold still 600 ms =
+     * right-click, two fingers = scroll, pinch = zoom (toolbar too).
+     * Fullscreen trackpad: drag moves the cursor, tap clicks at the cursor.
      */
-    private fun attachTouch(iv: ImageView, fullscreen: Boolean) {
+    private fun attachTouch(touchView: View, iv: ImageView, fullscreen: Boolean) {
         var downX = 0f; var downY = 0f; var downAt = 0L
+        var lastX = 0f; var lastY = 0f; var maxMoved = 0f
         var dragging = false; var longFired = false; var pressed = false; var multiTouch = false
+        var cursorDragging = false; var scrolling = false
+        var scrollVel = 0f; var lastMoveAt = 0L; var flingRunnable: Runnable? = null
         var lastMoveSent = 0L
         var twoFingerY = 0f; var scrollAccum = 0f
         var startSpan = 0f; var pinching = false; var panning = false
-        var lastTapAt = 0L; var pendingTap: Runnable? = null
+        var longRunnable: Runnable? = null
         val slop = dp(12).toFloat()
 
         fun fracXY(px: Float, py: Float): Pair<Double, Double>? {
             val d = iv.drawable ?: return null
-            val lx = if (fullscreen)
-                FullscreenMath.invertTouch(px, iv.width, fsScale, fsPanX) else px
-            val ly = if (fullscreen)
-                FullscreenMath.invertTouch(py, iv.height, fsScale, fsPanY) else py
-            return FullscreenMath.fraction(lx, ly, iv.width, iv.height,
-                d.intrinsicWidth, d.intrinsicHeight)
+            // Fullscreen touch arrives on the untransformed overlay, so undo
+            // zoom/pan + letterbox exactly once (touchFraction). The card
+            // preview is untransformed too (scale 1, no pan).
+            return if (fullscreen)
+                FullscreenMath.touchFraction(px, py, iv.width, iv.height,
+                    d.intrinsicWidth, d.intrinsicHeight, fsScale, fsPanX, fsPanY, fsFill)
+            else
+                FullscreenMath.fraction(px, py, iv.width, iv.height,
+                    d.intrinsicWidth, d.intrinsicHeight)
         }
 
-        fun frac(e: MotionEvent, index: Int = 0): Pair<Double, Double>? = fracXY(e.getX(index), e.getY(index))
+        fun frac(e: MotionEvent, index: Int = 0): Pair<Double, Double>? =
+            fracXY(e.getX(index), e.getY(index))
 
         fun span(e: MotionEvent): Float {
             if (e.pointerCount < 2) return 0f
@@ -772,30 +929,52 @@ class MainActivity : Activity() {
             return sqrt(dx * dx + dy * dy)
         }
 
-        iv.setOnTouchListener { v, e ->
+        fun cancelLong() {
+            longRunnable?.let { ui.removeCallbacks(it) }; longRunnable = null
+        }
+
+        touchView.setOnTouchListener { v, e ->
             v.parent?.requestDisallowInterceptTouchEvent(true)
-            if (fullscreen && e.actionMasked == MotionEvent.ACTION_DOWN) showFsToolbar()
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downX = e.x; downY = e.y; downAt = System.currentTimeMillis(); pressed = true
+                    downX = e.x; downY = e.y; lastX = e.x; lastY = e.y
+                    downAt = System.currentTimeMillis(); pressed = true
                     dragging = false; longFired = false; multiTouch = false
-                    pinching = false; panning = false; scrollAccum = 0f
-                    val lx = e.x; val ly = e.y; val startedAt = downAt
-                    ui.postDelayed({
-                        if (pressed && !dragging && !panning && !longFired && startedAt == downAt) {
+                    pinching = false; panning = false; cursorDragging = false
+                    scrollAccum = 0f; maxMoved = 0f; scrolling = false; scrollVel = 0f
+                    flingRunnable?.let { ui.removeCallbacks(it) }; flingRunnable = null
+                    val startedAt = downAt
+                    // Right-click only on a deliberate still hold (600 ms).
+                    // Any drift past the slop cancels it, so a normal tap —
+                    // even a slow one — can never pop up a context menu.
+                    val r = Runnable {
+                        if (pressed && startedAt == downAt && !dragging && !panning &&
+                                !cursorDragging && !multiTouch && !longFired &&
+                                FullscreenMath.shouldLongPress(
+                                    System.currentTimeMillis() - downAt, maxMoved, slop)) {
                             longFired = true
-                            pendingTap?.let { ui.removeCallbacks(it) }; pendingTap = null
-                            fracXY(lx, ly)?.let { (x, y) -> clickAt(x, y, "right") }
+                            if (fullscreen) fsOverlay?.showRipple(downX, downY, RED)
+                            if (fullscreen && fsTrackpad) {
+                                clickAt(fsCursorX, fsCursorY, "right")
+                            } else {
+                                fracXY(downX, downY)?.let { (x, y) ->
+                                    fsCursorX = x; fsCursorY = y
+                                    clickAt(x, y, "right")
+                                }
+                            }
+                            fsOverlay?.invalidate()
                         }
-                    }, 520)
+                    }
+                    longRunnable = r
+                    ui.postDelayed(r, FullscreenMath.LONG_PRESS_MS)
                     true
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     if (e.pointerCount == 2) {
                         multiTouch = true
+                        cancelLong()
                         twoFingerY = (e.getY(0) + e.getY(1)) / 2f
                         startSpan = span(e); pinching = false; scrollAccum = 0f
-                        pendingTap?.let { ui.removeCallbacks(it) }; pendingTap = null
                         if (dragging) { // cancel drag before scrolling/zooming
                             dragging = false
                             send("/api/mouse", JSONObject().put("action", "up").put("button", "left"), "Mouse")
@@ -826,73 +1005,124 @@ class MainActivity : Activity() {
                             }
                         }
                     } else if (!longFired) {
-                        val moved = abs(e.x - downX) + abs(e.y - downY)
-                        if (fullscreen && FullscreenMath.isZoomed(fsScale)) {
+                        val dx = e.x - downX; val dy = e.y - downY
+                        val moved = sqrt(dx * dx + dy * dy)
+                        if (moved > maxMoved) maxMoved = moved
+                        if (maxMoved > slop) cancelLong()
+                        if (fullscreen && fsTrackpad) {
+                            // Trackpad: drag moves the PC cursor, tap clicks there.
+                            if (!cursorDragging && moved > slop) cursorDragging = true
+                            if (cursorDragging) {
+                                val d = iv.drawable
+                                if (d != null) {
+                                    val (nx, ny) = FullscreenMath.trackpadMove(
+                                        fsCursorX, fsCursorY, e.x - lastX, e.y - lastY,
+                                        iv.width, iv.height,
+                                        d.intrinsicWidth, d.intrinsicHeight, fsScale, fsFill)
+                                    fsCursorX = nx; fsCursorY = ny
+                                    fsOverlay?.invalidate()
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastMoveSent >= 40) {
+                                        lastMoveSent = now
+                                        send("/api/moveto",
+                                            JSONObject().put("x", nx).put("y", ny), "Move")
+                                    }
+                                }
+                            }
+                        } else if (fullscreen && FullscreenMath.isZoomed(fsScale)) {
                             // Zoomed: one finger pans the view instead of dragging on the PC.
                             if (!panning && moved > slop) panning = true
                             if (panning) {
-                                fsPanX += e.x - downX; fsPanY += e.y - downY
-                                downX = e.x; downY = e.y
+                                fsPanX += e.x - lastX; fsPanY += e.y - lastY
                                 applyFsTransform()
                             }
-                        } else if (!dragging && moved > slop) {
-                            dragging = true
-                            pendingTap?.let { ui.removeCallbacks(it) }; pendingTap = null
-                            fracXY(downX, downY)?.let { (x, y) ->
-                                send("/api/moveto", JSONObject().put("x", x).put("y", y), "Move")
-                                send("/api/mouse", JSONObject().put("action", "down").put("button", "left"), "Mouse")
+                        } else {
+                            // Direct mode: one-finger drag scrolls the PC
+                            // content naturally, like a phone — the page
+                            // follows the finger. No click, no right-click.
+                            if (!scrolling && moved > slop) {
+                                scrolling = true
+                                scrollAccum = 0f; lastMoveAt = System.currentTimeMillis()
                             }
-                        } else if (dragging) {
-                            val now = System.currentTimeMillis()
-                            if (now - lastMoveSent >= 40) {
-                                lastMoveSent = now
-                                frac(e)?.let { (x, y) ->
-                                    send("/api/moveto", JSONObject().put("x", x).put("y", y), "Move") }
+                            if (scrolling) {
+                                val now = System.currentTimeMillis()
+                                val dt = (now - lastMoveAt).coerceAtLeast(1)
+                                val dyStep = e.y - lastY
+                                scrollVel = scrollVel * 0.7f + (dyStep / dt) * 0.3f
+                                lastMoveAt = now
+                                scrollAccum += dyStep
+                                val (steps, rest) = FullscreenMath.scrollSteps(
+                                    scrollAccum, dp(28).toFloat())
+                                scrollAccum = rest
+                                if (steps != 0) send("/api/scroll",
+                                    JSONObject().put("d", if (steps > 0) 1 else -1)
+                                        .put("n", abs(steps) * 2), "Scroll")
                             }
                         }
                     }
+                    lastX = e.x; lastY = e.y
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     pressed = false
+                    cancelLong()
                     val held = System.currentTimeMillis() - downAt
                     when {
+                        scrolling && e.actionMasked == MotionEvent.ACTION_UP &&
+                                abs(scrollVel) > 0.3f -> {
+                            // Momentum: keep scrolling with decaying speed.
+                            var vel = scrollVel
+                            var accum = scrollAccum
+                            lateinit var fling: Runnable
+                            fling = Runnable {
+                                vel = FullscreenMath.flingDecay(vel)
+                                if (vel != 0f && !pressed) {
+                                    accum += vel * 16f
+                                    val (steps, rest) = FullscreenMath.scrollSteps(
+                                        accum, dp(28).toFloat())
+                                    accum = rest
+                                    if (steps != 0) send("/api/scroll",
+                                        JSONObject().put("d", if (steps > 0) 1 else -1)
+                                            .put("n", abs(steps) * 2), "Scroll")
+                                    flingRunnable = fling
+                                    ui.postDelayed(fling, 16)
+                                } else flingRunnable = null
+                            }
+                            flingRunnable = fling
+                            ui.postDelayed(fling, 16)
+                            scrolling = false
+                        }
                         dragging -> {
                             frac(e)?.let { (x, y) ->
+                                fsCursorX = x; fsCursorY = y
                                 send("/api/moveto", JSONObject().put("x", x).put("y", y), "Move") }
                             send("/api/mouse", JSONObject().put("action", "up").put("button", "left"), "Mouse")
                             dragging = false
                         }
                         e.actionMasked == MotionEvent.ACTION_UP && !longFired && !multiTouch &&
-                                !panning && held < 500 -> {
+                                !panning && !cursorDragging && !scrolling &&
+                                FullscreenMath.isTap(held, maxMoved, slop) -> {
                             if (!fullscreen) {
                                 openFullscreen()
+                            } else if (fsTrackpad) {
+                                // Immediate click at the cursor — no delay.
+                                fsOverlay?.showRipple(e.x, e.y)
+                                clickAt(fsCursorX, fsCursorY)
                             } else {
-                                val now = System.currentTimeMillis()
-                                if (now - lastTapAt < 320) {
-                                    // Double-tap: cancel the pending click, toggle zoom.
-                                    pendingTap?.let { ui.removeCallbacks(it) }; pendingTap = null
-                                    lastTapAt = 0L
-                                    fsScale = FullscreenMath.toggledScale(fsScale)
-                                    if (FullscreenMath.isZoomed(fsScale)) {
-                                        fsPanX = FullscreenMath.panForTap(e.x, iv.width, fsScale)
-                                        fsPanY = FullscreenMath.panForTap(e.y, iv.height, fsScale)
-                                    } else { fsPanX = 0f; fsPanY = 0f }
-                                    applyFsTransform()
-                                } else {
-                                    lastTapAt = now
-                                    val tap = frac(e)
-                                    val r = Runnable {
-                                        pendingTap = null
-                                        tap?.let { (x, y) -> clickAt(x, y) }
-                                    }
-                                    pendingTap = r
-                                    ui.postDelayed(r, 330)
+                                // Immediate click exactly where the finger
+                                // landed (down point, not lift drift).
+                                fsOverlay?.showRipple(downX, downY)
+                                fracXY(downX, downY)?.let { (x, y) ->
+                                    fsCursorX = x; fsCursorY = y
+                                    clickAt(x, y)
                                 }
+                                fsOverlay?.invalidate()
                             }
                         }
                     }
-                    if (e.actionMasked == MotionEvent.ACTION_UP) { pinching = false; panning = false }
+                    if (e.actionMasked == MotionEvent.ACTION_UP) {
+                        pinching = false; panning = false; cursorDragging = false; scrolling = false
+                    }
                     v.parent?.requestDisallowInterceptTouchEvent(false)
                     true
                 }
@@ -901,6 +1131,7 @@ class MainActivity : Activity() {
                     // remaining finger does not jump into a drag/pan.
                     downX = e.getX(if (e.actionIndex == 0) 1 else 0)
                     downY = e.getY(if (e.actionIndex == 0) 1 else 0)
+                    lastX = downX; lastY = downY; maxMoved = 0f
                     downAt = System.currentTimeMillis()
                     pinching = false
                     true
@@ -1806,7 +2037,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.1.3", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.1.4", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -1908,7 +2139,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.1.3 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.1.4 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }
