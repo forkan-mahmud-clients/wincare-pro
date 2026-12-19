@@ -192,11 +192,11 @@ class ForegroundInfoTests(unittest.TestCase):
     def test_version_025(self):
         from pccleaner import __version__
         self.assertEqual(__version__, "0.2.5")
-        build = (ROOT / "android/build.sh").read_text()
+        build = (ROOT / "android/build.sh").read_text(encoding="utf-8")
         self.assertIn('VERSION_NAME="0.2.5"', build)
         self.assertIn("VERSION_CODE=17", build)
         kt = (ROOT / "android/app/src/main/java/com/dgrowth/"
-              "wincarepro/MainActivity.kt").read_text()
+              "wincarepro/MainActivity.kt").read_text(encoding="utf-8")
         # Administrator toast gated on the real reason.
         self.assertIn('reason == "foreground_elevated"', kt)
         self.assertIn("PC busy — touch পৌঁছায়নি", kt)
