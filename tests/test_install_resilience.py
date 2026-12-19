@@ -31,6 +31,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 
+class _Resp:
+    """Fully-read response (context manager like urlopen's)."""
+    def __init__(self, status, headers, body):
+        self.status, self.headers, self._body = status, headers, body
+    def read(self):
+        return self._body
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+
+
 class InstallTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -154,10 +166,27 @@ class HealthEndpointTests(InstallTestCase):
         return server, paired["token"]
 
     def _get(self, path, token, timeout=5):
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{self.PORT}{path}",
-            headers={"Authorization": f"Bearer {token}"})
-        return urllib.request.urlopen(req, timeout=timeout)
+        # Windows CI: a just-restarted/stopped server can RST the
+        # first connection (WinError 10054) while the old socket
+        # drains. GETs are idempotent — retry briefly instead of
+        # flaking; HTTPError is a real answer, never retried.
+        last = None
+        for attempt in range(6):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.PORT}{path}",
+                headers={"Authorization": f"Bearer {token}",
+                         "Connection": "close"})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    body = resp.read()  # read inside retry: RST can hit here too
+                    return _Resp(resp.status, resp.headers, body)
+            except urllib.error.HTTPError:
+                raise
+            except (ConnectionResetError, ConnectionAbortedError,
+                    BrokenPipeError, urllib.error.URLError) as exc:
+                last = exc
+                time.sleep(0.15 * (attempt + 1))
+        raise last
 
     def test_health_fast_and_screen_503_reason_during_uac(self):
         state = {"mode": "ok"}
