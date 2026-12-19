@@ -131,6 +131,120 @@ class PairingTests(DataDirTestCase):
         self.assertIsNone(pm2.pair(code2, "Phone"))
 
 
+class PairingPersistenceTests(DataDirTestCase):
+    """0.1.5: pairing is permanent until revoked; transient store
+    problems must never look like a revoke (the dropped-connection bug)."""
+
+    def _paired(self):
+        from pccleaner.pairing import PairingManager
+        pm = PairingManager()
+        result = pm.pair(pm.new_code(), "Test Phone")
+        self.assertIsNotNone(result)
+        return pm, result
+
+    def test_survives_restart_and_never_expires(self):
+        from pccleaner.pairing import PairingManager
+        from pccleaner.storage import data_dir
+        _pm, result = self._paired()
+        # Simulate PC app restart/update: brand-new manager, same data dir.
+        pm2 = PairingManager()
+        status, device = pm2.validate_status(result["token"])
+        self.assertEqual(status, "ok")
+        self.assertEqual(device["device_id"], result["device_id"])
+        # Even an old record whose 90-day expires_at has passed stays valid.
+        path = data_dir() / "devices.json"
+        rows = json.loads(path.read_text())
+        rows[0]["expires_at"] = int(time.time()) - 86400
+        path.write_text(json.dumps(rows))
+        self.assertEqual(PairingManager().validate_status(result["token"])[0], "ok")
+
+    def test_revoked_is_definitive_and_distinct(self):
+        from pccleaner.pairing import PairingManager
+        pm, result = self._paired()
+        self.assertEqual(pm.validate_status("")[0], "no_token")
+        self.assertEqual(pm.validate_status("never-paired")[0], "revoked")
+        self.assertTrue(pm.revoke(result["device_id"]))
+        self.assertEqual(PairingManager().validate_status(result["token"])[0],
+                         "revoked")
+
+    def test_corrupt_store_is_transient_not_revoked(self):
+        from pccleaner.pairing import PairingManager
+        from pccleaner.storage import data_dir, ensure_data_dir
+        _pm, result = self._paired()
+        (data_dir() / "devices.json").write_text("{torn write")
+        status, device = PairingManager().validate_status(result["token"])
+        self.assertEqual(status, "store_error")  # phone reconnects, keeps token
+        self.assertIsNone(device)
+        # Pairing again preserves the corrupt file aside instead of wiping it.
+        pm = PairingManager()
+        self.assertIsNotNone(pm.pair(pm.new_code(), "Phone 2"))
+        backups = list(data_dir().glob("devices.corrupt-*.json"))
+        self.assertEqual(len(backups), 1)
+        self.assertIn("torn write", backups[0].read_text())
+
+    def test_concurrent_validate_never_fails(self):
+        # Regression: screen/status/file polls validate concurrently;
+        # the old shared-tmp rewrite raced and produced false 401s.
+        import threading
+        from pccleaner.pairing import PairingManager
+        from pccleaner.storage import data_dir
+        _pm, result = self._paired()
+        failures = []
+
+        def hammer():
+            pm = PairingManager()
+            for _ in range(60):
+                if pm.validate_status(result["token"])[0] != "ok":
+                    failures.append(1)
+
+        threads = [threading.Thread(target=hammer) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(failures, [])
+        rows = json.loads((data_dir() / "devices.json").read_text())
+        self.assertEqual(len(rows), 1)
+
+    def test_rapid_validate_does_not_rewrite_store(self):
+        from pccleaner.storage import data_dir
+        pm, result = self._paired()
+        path = data_dir() / "devices.json"
+        before = path.read_text()
+        for _ in range(20):
+            self.assertIsNotNone(pm.validate(result["token"]))
+        self.assertEqual(path.read_text(), before)  # last_seen throttled
+
+    def test_server_revoked_vs_required_bodies(self):
+        from pccleaner.remote_server import RemoteServer
+        server = RemoteServer(port=18776)
+        server.start()
+        try:
+            result = server.pairing.pair(server.pairing.new_code(), "Phone")
+            self.assertIsNotNone(result)
+
+            def status_code(headers):
+                req = urllib.request.Request(
+                    "http://127.0.0.1:18776/api/status", headers=headers)
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, resp.read().decode()
+                except urllib.error.HTTPError as e:
+                    return e.code, e.read().decode()
+
+            code, _ = status_code({"Authorization": f"Bearer {result['token']}"})
+            self.assertEqual(code, 200)
+            code, body = status_code({})
+            self.assertEqual((code, json.loads(body)["error"]),
+                             (401, "pairing_required"))
+            server.pairing.revoke(result["device_id"])
+            code, body = status_code({"Authorization": f"Bearer {result['token']}"})
+            self.assertEqual((code, json.loads(body)["error"]),
+                             (401, "pairing_revoked"))
+        finally:
+            server.stop()
+
+
 class HealthTests(unittest.TestCase):
     def test_formula(self):
         from pccleaner.health import health_score

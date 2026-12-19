@@ -290,10 +290,27 @@ class RemoteServer:
                     pass
 
             def _device(self):
+                return self._auth()[0]
+
+            def _auth(self):
+                """(device, None) when paired; else (None, (code, body)).
+
+                Only a definitively revoked/unknown token gets
+                401 pairing_revoked (the phone then asks for a new
+                code). A transient store problem is 503 so the phone
+                keeps its pairing and reconnects. No token at all is
+                401 pairing_required.
+                """
                 header = self.headers.get("Authorization") or ""
-                if header.startswith("Bearer "):
-                    return outer.pairing.validate(header[7:].strip())
-                return None
+                token = header[7:].strip() if header.startswith("Bearer ") else ""
+                status, device = outer.pairing.validate_status(token)
+                if status == "ok":
+                    return device, None
+                if status == "revoked":
+                    return None, (401, {"error": "pairing_revoked"})
+                if status == "store_error":
+                    return None, (503, {"error": "pairing_store_unavailable"})
+                return None, (401, {"error": "pairing_required"})
 
             def _authed(self):
                 return self._device() is not None
@@ -307,8 +324,9 @@ class RemoteServer:
 
             def do_GET(self):
                 url = urlparse(self.path)
-                if not self._authed():
-                    return self._send(401, {"error": "pairing required"})
+                _dev, err = self._auth()
+                if err is not None:
+                    return self._send(err[0], err[1])
                 if url.path == "/screen.jpg":
                     q = parse_qs(url.query)
                     try:
@@ -401,8 +419,9 @@ class RemoteServer:
                     if result is None:
                         return self._send(403, {"error": "invalid or expired code"})
                     return self._send(200, result)
-                if not self._authed():
-                    return self._send(401, {"error": "pairing required"})
+                _dev, err = self._auth()
+                if err is not None:
+                    return self._send(err[0], err[1])
                 inj = outer.injector
                 try:
                     if url.path == "/api/click":
@@ -447,9 +466,9 @@ class RemoteServer:
                 """Phone -> PC: raw binary body streamed to disk, 1 MiB
                 chunks, .part file removed on cancel/failure, never
                 overwrites an existing received file."""
-                device = self._device()
-                if device is None:
-                    return self._send(401, {"error": "pairing required"})
+                device, err = self._auth()
+                if err is not None:
+                    return self._send(err[0], err[1])
                 try:
                     size = int(self.headers.get("Content-Length") or -1)
                 except ValueError:

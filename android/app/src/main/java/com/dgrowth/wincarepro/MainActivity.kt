@@ -115,7 +115,8 @@ class MainActivity : Activity() {
     private var fsHideRunnable: Runnable? = null
     private var fsOverlay: TouchOverlayView? = null
     private var fsTrackpad = false          // false = direct touch, true = trackpad
-    private var fsFill = true               // true = crop-fill edge-to-edge, false = fit
+    // Display mode: STRETCH (default, whole PC fills phone) / FIT / CROP
+    private var fsMode = FullscreenMath.MODE_STRETCH
     private var fsCursorX = 0.5             // PC cursor position (fraction)
     private var fsCursorY = 0.5
     private var statusView: TextView? = null
@@ -143,7 +144,8 @@ class MainActivity : Activity() {
             ?.parsed?.let { host = it.host; port = it.port }
         token = prefs.getString("token", "") ?: ""
         fsTrackpad = prefs.getBoolean("fs_trackpad", false)
-        fsFill = prefs.getBoolean("fs_fill", true)
+        fsMode = prefs.getInt("fs_mode", FullscreenMath.MODE_STRETCH)
+        if (fsMode !in 0..2) fsMode = FullscreenMath.MODE_STRETCH
         showDesktop()
         startClock()
     }
@@ -357,7 +359,7 @@ class MainActivity : Activity() {
         c.addView(status)
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.4 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.1.5 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -392,14 +394,34 @@ class MainActivity : Activity() {
     private fun api(method: String, path: String, jsonBody: String? = null): Pair<Int, String> =
         http(method, host, port, path, jsonBody, token)
 
-    private fun onUnauthorized() {
-        ui.post {
-            if (!inControl) return@post
-            token = ""
-            prefs.edit().remove("token").apply()
-            toast("Session expired — please pair again.", true)
-            showPairing("Your pairing is no longer valid. Enter a new code from the PC.")
+    /**
+     * Auth failure from the PC. Pairing is permanent until revoked on
+     * the PC: only the definitive 401 pairing_revoked clears the token
+     * and asks for a new code. Every transient failure (Wi-Fi drop, PC
+     * restarting, generic 401 from an older PC build, 5xx) keeps the
+     * token and reconnects — see ReconnectLogic.
+     */
+    private fun onUnauthorized(httpCode: Int = 401, body: String? = null) {
+        if (ReconnectLogic.isRevoked(httpCode, body)) {
+            ui.post {
+                token = ""
+                prefs.edit().remove("token").apply()
+                toast("Pairing was removed on the PC — please pair again.", true)
+                showPairing("This phone was unpaired on the PC. " +
+                    "Enter a new code from the PC to pair again.")
+            }
+        } else {
+            showReconnecting()
         }
+    }
+
+    /** Transient disconnect: pairing stays saved, auto-reconnect runs. */
+    private fun showReconnecting() {
+        ui.post {
+            if (inControl) statusView?.text =
+                "🔄 Reconnecting… pairing is saved, no new code needed"
+        }
+        toast("Reconnecting to PC…")
     }
 
     /** Fire-and-forget ordered command; errors toast (throttled), 401 returns to pairing. */
@@ -408,7 +430,7 @@ class MainActivity : Activity() {
             try {
                 val (code, resp) = api("POST", path, body.toString())
                 when {
-                    code == 401 || code == 403 -> onUnauthorized()
+                    code == 401 -> onUnauthorized(code, resp)
                     code !in 200..299 -> {
                         val err = try { JSONObject(resp).optString("error") } catch (e: Exception) { "" }
                         toast((label ?: "Command") + " failed ($code)" + if (err.isNotEmpty()) ": $err" else "")
@@ -552,7 +574,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.4 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.1.5 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -604,7 +626,7 @@ class MainActivity : Activity() {
             val d = iv?.drawable
             if (iv != null && d != null && width > 0) {
                 FullscreenMath.forwardPoint(fsCursorX, fsCursorY, width, height,
-                    d.intrinsicWidth, d.intrinsicHeight, fsScale, fsPanX, fsPanY, fsFill)
+                    d.intrinsicWidth, d.intrinsicHeight, fsScale, fsPanX, fsPanY, fsMode)
                     ?.let { (cx, cy) ->
                         paint.style = Paint.Style.STROKE
                         paint.strokeWidth = dp(2).toFloat()
@@ -688,6 +710,18 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun fsScaleType(): ImageView.ScaleType = when (fsMode) {
+        FullscreenMath.MODE_FIT -> ImageView.ScaleType.FIT_CENTER
+        FullscreenMath.MODE_CROP -> ImageView.ScaleType.CENTER_CROP
+        else -> ImageView.ScaleType.FIT_XY   // stretch: whole PC, full phone
+    }
+
+    private fun fsModeIcon(): String = when (fsMode) {
+        FullscreenMath.MODE_FIT -> "▣"
+        FullscreenMath.MODE_CROP -> "✂"
+        else -> "⛶"
+    }
+
     private fun openFullscreen() {
         if (fullscreenActive) return
         fullscreenActive = true
@@ -698,8 +732,7 @@ class MainActivity : Activity() {
         val frame = FrameLayout(this)
         frame.setBackgroundColor(Color.BLACK)
         val iv = ImageView(this)
-        iv.scaleType = if (fsFill) ImageView.ScaleType.CENTER_CROP
-            else ImageView.ScaleType.FIT_CENTER
+        iv.scaleType = fsScaleType()
         iv.setBackgroundColor(Color.BLACK)
         iv.contentDescription = "Live PC screen, full screen"
         lastBitmap?.let { iv.setImageBitmap(it) }
@@ -762,7 +795,7 @@ class MainActivity : Activity() {
                 // Zoom toward the cursor so the point of interest stays visible.
                 val d = iv.drawable
                 val p = if (d != null) FullscreenMath.forwardPoint(fsCursorX, fsCursorY,
-                    iv.width, iv.height, d.intrinsicWidth, d.intrinsicHeight, 1f, 0f, 0f, fsFill)
+                    iv.width, iv.height, d.intrinsicWidth, d.intrinsicHeight, 1f, 0f, 0f, fsMode)
                 else null
                 fsPanX = FullscreenMath.panForTap(p?.first ?: iv.width / 2f, iv.width, fsScale)
                 fsPanY = FullscreenMath.panForTap(p?.second ?: iv.height / 2f, iv.height, fsScale)
@@ -770,14 +803,20 @@ class MainActivity : Activity() {
             applyFsTransform()
         })
         lateinit var fitBtn: Button
-        fitBtn = fsBtn(if (fsFill) "▣" else "⛶", "Fill screen / fit whole PC screen") {
-            fsFill = !fsFill
-            prefs.edit().putBoolean("fs_fill", fsFill).apply()
-            fitBtn.text = if (fsFill) "▣" else "⛶"
-            iv.scaleType = if (fsFill) ImageView.ScaleType.CENTER_CROP
-                else ImageView.ScaleType.FIT_CENTER
-            toast(if (fsFill) "Fill: PC screen covers whole phone (edges cropped)"
-                else "Fit: whole PC screen visible", true)
+        fitBtn = fsBtn(fsModeIcon(),
+            "Screen mode: Stretch (whole PC fills phone) / Fit / Crop") {
+            fsMode = (fsMode + 1) % 3
+            prefs.edit().putInt("fs_mode", fsMode).apply()
+            fitBtn.text = fsModeIcon()
+            iv.scaleType = fsScaleType()
+            toast(when (fsMode) {
+                FullscreenMath.MODE_FIT ->
+                    "Fit: whole PC screen, true shape (black bars)"
+                FullscreenMath.MODE_CROP ->
+                    "Crop: fills phone, top/bottom edges cut off"
+                else ->
+                    "Stretch: whole PC fills phone — Start + taskbar visible"
+            }, true)
             fsOverlay?.invalidate()
         }
         bar.addView(fitBtn)
@@ -914,7 +953,7 @@ class MainActivity : Activity() {
             // preview is untransformed too (scale 1, no pan).
             return if (fullscreen)
                 FullscreenMath.touchFraction(px, py, iv.width, iv.height,
-                    d.intrinsicWidth, d.intrinsicHeight, fsScale, fsPanX, fsPanY, fsFill)
+                    d.intrinsicWidth, d.intrinsicHeight, fsScale, fsPanX, fsPanY, fsMode)
             else
                 FullscreenMath.fraction(px, py, iv.width, iv.height,
                     d.intrinsicWidth, d.intrinsicHeight)
@@ -1018,7 +1057,7 @@ class MainActivity : Activity() {
                                     val (nx, ny) = FullscreenMath.trackpadMove(
                                         fsCursorX, fsCursorY, e.x - lastX, e.y - lastY,
                                         iv.width, iv.height,
-                                        d.intrinsicWidth, d.intrinsicHeight, fsScale, fsFill)
+                                        d.intrinsicWidth, d.intrinsicHeight, fsScale, fsMode)
                                     fsCursorX = nx; fsCursorY = ny
                                     fsOverlay?.invalidate()
                                     val now = System.currentTimeMillis()
@@ -1148,6 +1187,7 @@ class MainActivity : Activity() {
         val gen = ++screenGeneration
         Thread {
             var lastStatusAt = 0L
+            var failStreak = 0
             while (polling && gen == screenGeneration) {
                 if (transferActive) {   // file transfer gets all bandwidth
                     try { Thread.sleep(700) } catch (e: InterruptedException) { break }
@@ -1161,8 +1201,24 @@ class MainActivity : Activity() {
                     conn.connectTimeout = 4000; conn.readTimeout = 6000
                     conn.setRequestProperty("Authorization", "Bearer $token")
                     val code = conn.responseCode
-                    if (code == 401 || code == 403) { conn.disconnect(); onUnauthorized(); break }
+                    if (code == 401) {
+                        val errBody = try {
+                            conn.errorStream?.bufferedReader()?.readText()
+                        } catch (e: Exception) { null }
+                        conn.disconnect()
+                        if (ReconnectLogic.isRevoked(code, errBody)) {
+                            onUnauthorized(code, errBody); break
+                        }
+                        // Transient (PC restarting / old build): keep the
+                        // pairing, back off, and keep retrying.
+                        showReconnecting()
+                        failStreak++
+                        try { Thread.sleep(ReconnectLogic.backoffMs(failStreak)) }
+                        catch (e: InterruptedException) { break }
+                        continue
+                    }
                     if (code == 200) {
+                        failStreak = 0
                         val bytes = conn.inputStream.use { it.readBytes() }
                         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                         if (bmp != null) ui.post {
@@ -1175,11 +1231,17 @@ class MainActivity : Activity() {
                     }
                     conn.disconnect()
                 } catch (e: Exception) {
+                    // Network drop / PC asleep / Wi-Fi reconnect: pairing
+                    // is untouched; retry with backoff until it returns.
                     ui.post {
                         if (inControl) statusView?.text =
-                            "⚠ Cannot reach PC at $host:$port — retrying… (${e.message ?: "network error"})"
+                            "🔄 Reconnecting to PC at $host:$port… " +
+                            "pairing is saved, no new code needed"
                     }
-                    Thread.sleep(1200)
+                    failStreak++
+                    try { Thread.sleep(ReconnectLogic.backoffMs(failStreak)) }
+                    catch (ie: InterruptedException) { break }
+                    continue
                 }
                 if (started - lastStatusAt > 5000) { lastStatusAt = started; loadStatus() }
                 val elapsed = System.currentTimeMillis() - started
@@ -1338,7 +1400,7 @@ class MainActivity : Activity() {
                 (if (code in 200..299) conn.inputStream else conn.errorStream)
                     ?.bufferedReader()?.readText() ?: ""
             } catch (e: Exception) { "" }
-            if (code == 401 || code == 403) { onUnauthorized(); return }
+            if (code == 401) { onUnauthorized(code, body); return }
             if (code !in 200..299) {
                 val err = try { JSONObject(body).optString("error") } catch (e: Exception) { "" }
                 throw Exception(err.ifEmpty { "PC refused upload ($code)" })
@@ -1388,7 +1450,7 @@ class MainActivity : Activity() {
         ioExec.execute {
             try {
                 val (code, resp) = api("GET", "/api/files/pending")
-                if (code == 401 || code == 403) { onUnauthorized(); return@execute }
+                if (code == 401) { onUnauthorized(code, resp); return@execute }
                 if (code != 200) {
                     if (manual) toast("Check failed ($code)", true)
                     return@execute
@@ -1458,7 +1520,11 @@ class MainActivity : Activity() {
             conn.connectTimeout = 8000; conn.readTimeout = 0
             conn.setRequestProperty("Authorization", "Bearer $token")
             val code = conn.responseCode
-            if (code == 401 || code == 403) { onUnauthorized(); return }
+            if (code == 401) {
+                val errBody = try { conn.errorStream?.bufferedReader()?.readText() }
+                    catch (e: Exception) { null }
+                onUnauthorized(code, errBody); return
+            }
             if (code != 200) throw Exception("PC could not send $name ($code)")
             val total = if (size > 0) size else conn.contentLengthLong
             val outStream: java.io.OutputStream
@@ -1570,7 +1636,7 @@ class MainActivity : Activity() {
         ioExec.execute {
             try {
                 val (code, resp) = api("GET", "/api/status")
-                if (code == 401 || code == 403) { onUnauthorized(); return@execute }
+                if (code == 401) { onUnauthorized(code, resp); return@execute }
                 if (code != 200) return@execute
                 val o = JSONObject(resp)
                 val hostName = o.optString("host", host)
@@ -1591,7 +1657,7 @@ class MainActivity : Activity() {
         ioExec.execute {
             try {
                 val (code, resp) = api("GET", "/api/launchers")
-                if (code == 401 || code == 403) { onUnauthorized(); return@execute }
+                if (code == 401) { onUnauthorized(code, resp); return@execute }
                 if (code != 200) return@execute
                 val arr = JSONArray(resp)
                 val names = (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotEmpty() }
@@ -1619,7 +1685,7 @@ class MainActivity : Activity() {
         ioExec.execute {
             try {
                 val (code, resp) = api("GET", "/api/apps")
-                if (code == 401 || code == 403) { onUnauthorized(); return@execute }
+                if (code == 401) { onUnauthorized(code, resp); return@execute }
                 if (code != 200) { toast("Apps failed ($code)"); return@execute }
                 val arr = JSONArray(resp)
                 data class AppInfo(val name: String, val count: Int, val mb: Double, val prot: Boolean)
@@ -2037,7 +2103,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.1.4", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.1.5", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2139,7 +2205,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.1.4 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.1.5 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }

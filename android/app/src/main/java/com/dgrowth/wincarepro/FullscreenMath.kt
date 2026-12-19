@@ -8,12 +8,23 @@ import kotlin.math.min
  * Pure zoom/pan math for the fullscreen PC-screen viewer (no Android types,
  * so it is unit-testable standalone like HostParser).
  *
- * The viewer ImageView uses FIT_CENTER and is then transformed with
- * scaleX/scaleY = [scale] and translationX/translationY = pan, around the
- * view centre. Touch points must be inverse-transformed before mapping to
- * PC-screen fractions.
+ * The viewer ImageView is transformed with scaleX/scaleY = [scale] and
+ * translationX/translationY = pan, around the view centre. Touch points
+ * must be inverse-transformed before mapping to PC-screen fractions.
+ *
+ * Display modes:
+ *  - [MODE_STRETCH] (default): FIT_XY — the ENTIRE PC screen stretched to
+ *    fill the whole phone edge-to-edge. No black bars, nothing cropped:
+ *    Windows taskbar/Start (bottom) and title bar (top) always visible.
+ *    X and Y scale independently (slight aspect distortion).
+ *  - [MODE_FIT]: FIT_CENTER — true aspect, whole PC screen, black bars.
+ *  - [MODE_CROP]: CENTER_CROP — fills phone, edges cropped off.
  */
 object FullscreenMath {
+    const val MODE_STRETCH = 0
+    const val MODE_FIT = 1
+    const val MODE_CROP = 2
+
     const val MIN_SCALE = 1f
     const val MAX_SCALE = 4f
     const val DOUBLE_TAP_SCALE = 2.5f
@@ -57,24 +68,40 @@ object FullscreenMath {
         return centre + (touch - centre - pan) / max(scale, 0.01f)
     }
 
+    /** Displayed image size + top-left offset for [mode] in the view. */
+    private fun displayed(viewW: Int, viewH: Int, imgW: Int, imgH: Int,
+                          mode: Int): FloatArray {
+        if (mode == MODE_STRETCH) {
+            // Independent x/y scale: whole image == whole view.
+            return floatArrayOf(viewW.toFloat(), viewH.toFloat(), 0f, 0f)
+        }
+        val s = if (mode == MODE_CROP)
+            max(viewW.toFloat() / imgW, viewH.toFloat() / imgH)
+        else min(viewW.toFloat() / imgW, viewH.toFloat() / imgH)
+        val dw = imgW * s; val dh = imgH * s
+        return floatArrayOf(dw, dh, (viewW - dw) / 2f, (viewH - dh) / 2f)
+    }
+
     /**
-     * Map an untransformed view point to a PC-screen fraction (0..1) for a
-     * FIT_CENTER image of [imgW]x[imgH] inside a [viewW]x[viewH] view.
-     * Returns null when sizes are unknown.
+     * Map an untransformed view point to a PC-screen fraction (0..1) for an
+     * [imgW]x[imgH] image inside a [viewW]x[viewH] view under [mode].
+     * In stretch mode x = px/viewW and y = py/viewH exactly, so every PC
+     * pixel (taskbar, title bar) is reachable. Null when sizes unknown.
      */
     fun fraction(px: Float, py: Float, viewW: Int, viewH: Int,
-                 imgW: Int, imgH: Int, fill: Boolean = false): Pair<Double, Double>? {
+                 imgW: Int, imgH: Int, mode: Int): Pair<Double, Double>? {
         if (imgW <= 0 || imgH <= 0 || viewW <= 0 || viewH <= 0) return null
-        // fill = centre-crop (covers the whole display, offsets go
-        // negative); otherwise FIT_CENTER letterbox.
-        val s = if (fill) max(viewW.toFloat() / imgW, viewH.toFloat() / imgH)
-            else min(viewW.toFloat() / imgW, viewH.toFloat() / imgH)
-        val dw = imgW * s; val dh = imgH * s
-        val ox = (viewW - dw) / 2f; val oy = (viewH - dh) / 2f
+        val (dw, dh, ox, oy) = displayed(viewW, viewH, imgW, imgH, mode)
         val x = ((px - ox) / dw).toDouble().coerceIn(0.0, 1.0)
         val y = ((py - oy) / dh).toDouble().coerceIn(0.0, 1.0)
         return x to y
     }
+
+    /** Legacy boolean form: fill = crop, otherwise fit. */
+    fun fraction(px: Float, py: Float, viewW: Int, viewH: Int,
+                 imgW: Int, imgH: Int, fill: Boolean = false): Pair<Double, Double>? =
+        fraction(px, py, viewW, viewH, imgW, imgH,
+            if (fill) MODE_CROP else MODE_FIT)
 
     /**
      * Decide whether a two-finger gesture is a pinch (span changed clearly)
@@ -98,9 +125,16 @@ object FullscreenMath {
     fun touchFraction(px: Float, py: Float, viewW: Int, viewH: Int,
                       imgW: Int, imgH: Int, scale: Float,
                       panX: Float, panY: Float,
-                      fill: Boolean = false): Pair<Double, Double>? =
+                      mode: Int): Pair<Double, Double>? =
         fraction(invertTouch(px, viewW, scale, panX),
-            invertTouch(py, viewH, scale, panY), viewW, viewH, imgW, imgH, fill)
+            invertTouch(py, viewH, scale, panY), viewW, viewH, imgW, imgH, mode)
+
+    fun touchFraction(px: Float, py: Float, viewW: Int, viewH: Int,
+                      imgW: Int, imgH: Int, scale: Float,
+                      panX: Float, panY: Float,
+                      fill: Boolean = false): Pair<Double, Double>? =
+        touchFraction(px, py, viewW, viewH, imgW, imgH, scale, panX, panY,
+            if (fill) MODE_CROP else MODE_FIT)
 
     /**
      * Forward map: PC fraction -> overlay px (for the cursor indicator).
@@ -109,17 +143,21 @@ object FullscreenMath {
     fun forwardPoint(fx: Double, fy: Double, viewW: Int, viewH: Int,
                      imgW: Int, imgH: Int, scale: Float,
                      panX: Float, panY: Float,
-                     fill: Boolean = false): Pair<Float, Float>? {
+                     mode: Int): Pair<Float, Float>? {
         if (imgW <= 0 || imgH <= 0 || viewW <= 0 || viewH <= 0) return null
-        val s = if (fill) max(viewW.toFloat() / imgW, viewH.toFloat() / imgH)
-            else min(viewW.toFloat() / imgW, viewH.toFloat() / imgH)
-        val dw = imgW * s; val dh = imgH * s
-        val ox = (viewW - dw) / 2f; val oy = (viewH - dh) / 2f
+        val (dw, dh, ox, oy) = displayed(viewW, viewH, imgW, imgH, mode)
         val lx = ox + fx.toFloat() * dw
         val ly = oy + fy.toFloat() * dh
         return (viewW / 2f + (lx - viewW / 2f) * scale + panX) to
             (viewH / 2f + (ly - viewH / 2f) * scale + panY)
     }
+
+    fun forwardPoint(fx: Double, fy: Double, viewW: Int, viewH: Int,
+                     imgW: Int, imgH: Int, scale: Float,
+                     panX: Float, panY: Float,
+                     fill: Boolean = false): Pair<Float, Float>? =
+        forwardPoint(fx, fy, viewW, viewH, imgW, imgH, scale, panX, panY,
+            if (fill) MODE_CROP else MODE_FIT)
 
     /**
      * Trackpad mode: move the PC cursor fraction by a finger delta.
@@ -128,16 +166,21 @@ object FullscreenMath {
      */
     fun trackpadMove(fx: Double, fy: Double, dxPx: Float, dyPx: Float,
                      viewW: Int, viewH: Int, imgW: Int, imgH: Int,
-                     scale: Float, fill: Boolean = false): Pair<Double, Double> {
+                     scale: Float, mode: Int): Pair<Double, Double> {
         if (imgW <= 0 || imgH <= 0 || viewW <= 0 || viewH <= 0) return fx to fy
-        val s = if (fill) max(viewW.toFloat() / imgW, viewH.toFloat() / imgH)
-            else min(viewW.toFloat() / imgW, viewH.toFloat() / imgH)
-        val dw = imgW * s * max(scale, 0.01f)
-        val dh = imgH * s * max(scale, 0.01f)
+        val (dw0, dh0) = displayed(viewW, viewH, imgW, imgH, mode)
+        val dw = dw0 * max(scale, 0.01f)
+        val dh = dh0 * max(scale, 0.01f)
         val nx = (fx + dxPx * TRACKPAD_GAIN / dw).coerceIn(0.0, 1.0)
         val ny = (fy + dyPx * TRACKPAD_GAIN / dh).coerceIn(0.0, 1.0)
         return nx to ny
     }
+
+    fun trackpadMove(fx: Double, fy: Double, dxPx: Float, dyPx: Float,
+                     viewW: Int, viewH: Int, imgW: Int, imgH: Int,
+                     scale: Float, fill: Boolean = false): Pair<Double, Double> =
+        trackpadMove(fx, fy, dxPx, dyPx, viewW, viewH, imgW, imgH, scale,
+            if (fill) MODE_CROP else MODE_FIT)
 
     /**
      * One-finger natural scroll: finger drags content with it, like a phone.

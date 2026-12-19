@@ -42,6 +42,12 @@ downloads and uses all features free.
 - **Mobile Control** — control the PC from the Android app on home Wi-Fi:
   live screen, tap/hold/drag/two-finger scroll, keyboard, power, apps.
   Pairing uses a 6-digit one-time code; each phone gets a revocable token.
+  Pairing is permanent until revoked on the PC — it survives PC/phone app
+  updates, restarts and Wi-Fi reconnects; a dropped connection shows
+  "Reconnecting…" and retries automatically, never asking for a new code
+  unless the device was unpaired on the PC. Full-screen phone view
+  defaults to Stretch (whole PC screen fills the entire phone, Start/
+  taskbar + title bar visible), with Fit and Crop in the side menu.
   The PC page shows IP, Port and the full IP:port address separately with
   copy buttons; the phone accepts the full address pasted whole, with or
   without http:// and trailing slash.
@@ -82,9 +88,9 @@ python3 -m unittest discover -s tests -v
 ## Build
 - Windows: GitHub Actions `windows-latest` runs tests, builds the app with
   PyInstaller (PySide6 GUI), smoke-tests it, and compiles the Inno Setup
-  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.1.4.exe`.
+  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.1.5.exe`.
 - Android: `android/build.sh` (aapt2 → kotlinc → d8 → zipalign →
-  apksigner) → `WinCare Pro Mobile 0.1.4.apk`, release-signed with the
+  apksigner) → `WinCare Pro Mobile 0.1.5.apk`, release-signed with the
   keystore kept outside this public repo. CI compile-checks Android only.
 
 Design: `DESIGN_SPEC.md` + `design/`. Product plan: `PRODUCT_BLUEPRINT.md`.

@@ -171,5 +171,56 @@ fun main() {
     val tpFill = FullscreenMath.trackpadMove(0.5, 0.5, 240f, 0f, 2400, 1080, 1280, 720, 1f, true)
     check(abs(tpFill.first - 0.66) < 0.001) { "trackpad fill = $tpFill" }; passed++
 
+    // ---- 0.1.5 stretch-to-fill (default): whole PC + full phone ----
+    // Phone 2400x1080, image 1280x720. Stretch: x=px/2400, y=py/1080
+    // independently, so title bar (top) and taskbar/Start (bottom) show.
+    val ST = FullscreenMath.MODE_STRETCH
+    check(ST == 0 && FullscreenMath.MODE_FIT == 1 &&
+        FullscreenMath.MODE_CROP == 2) { "mode constants" }; passed++
+    fracNear(FullscreenMath.touchFraction(0f, 0f, 2400, 1080, 1280, 720, 1f, 0f, 0f, ST),
+        0.0, 0.0, "stretch top-left = PC top-left (title bar)")
+    fracNear(FullscreenMath.touchFraction(2400f, 1080f, 2400, 1080, 1280, 720, 1f, 0f, 0f, ST),
+        1.0, 1.0, "stretch bottom-right = PC bottom-right (taskbar)")
+    fracNear(FullscreenMath.touchFraction(1200f, 0f, 2400, 1080, 1280, 720, 1f, 0f, 0f, ST),
+        0.5, 0.0, "stretch top edge = PC y 0 (not cropped)")
+    fracNear(FullscreenMath.touchFraction(1200f, 1080f, 2400, 1080, 1280, 720, 1f, 0f, 0f, ST),
+        0.5, 1.0, "stretch bottom edge = PC y 1 (taskbar visible)")
+    // Independent x/y scale: quarter across + three-quarter down.
+    fracNear(FullscreenMath.touchFraction(600f, 810f, 2400, 1080, 1280, 720, 1f, 0f, 0f, ST),
+        0.25, 0.75, "stretch independent x/y")
+    // Windows Start button ~ PC (28,1060)/1920x1080 -> phone (35,1060).
+    fracNear(FullscreenMath.touchFraction(35f, 1060f, 2400, 1080, 1280, 720, 1f, 0f, 0f, ST),
+        28.0 / 1920, 1060.0 / 1080, "stretch Start button reachable")
+    // Minimize button ~ PC (1820,20) -> phone (2275,20).
+    fracNear(FullscreenMath.touchFraction(2275f, 20f, 2400, 1080, 1280, 720, 1f, 0f, 0f, ST),
+        1820.0 / 1920, 20.0 / 1080, "stretch minimize reachable")
+    // Forward map (cursor indicator) in stretch: corners pin to phone edges.
+    val f00 = FullscreenMath.forwardPoint(0.0, 1.0, 2400, 1080, 1280, 720, 1f, 0f, 0f, ST)!!
+    check(abs(f00.first) < 0.01f && abs(f00.second - 1080f) < 0.01f) {
+        "stretch forward Start corner = $f00" }; passed++
+    val f11 = FullscreenMath.forwardPoint(1.0, 0.0, 2400, 1080, 1280, 720, 1f, 0f, 0f, ST)!!
+    check(abs(f11.first - 2400f) < 0.01f && abs(f11.second) < 0.01f) {
+        "stretch forward top-right = $f11" }; passed++
+    // Stretch + zoom 2.5 + pan round-trips.
+    for ((fx, fy) in listOf(0.5 to 0.5, 0.02 to 0.98, 0.95 to 0.02, 0.25 to 0.75)) {
+        val t = FullscreenMath.forwardPoint(fx, fy, 2400, 1080, 1280, 720, 2.5f, -400f, 150f, ST)!!
+        fracNear(FullscreenMath.touchFraction(t.first, t.second,
+            2400, 1080, 1280, 720, 2.5f, -400f, 150f, ST), fx, fy,
+            "stretch zoom round-trip $fx,$fy")
+    }
+    // Trackpad stretch: x normalised by 2400, y by 1080 (independent).
+    val tpS = FullscreenMath.trackpadMove(0.5, 0.5, 240f, 108f, 2400, 1080, 1280, 720, 1f, ST)
+    check(abs(tpS.first - 0.66) < 0.001 && abs(tpS.second - 0.66) < 0.001) {
+        "trackpad stretch = $tpS" }; passed++
+    // 4:3 PC image stretched: corners still exact.
+    fracNear(FullscreenMath.touchFraction(2400f, 1080f, 2400, 1080, 1024, 768, 1f, 0f, 0f, ST),
+        1.0, 1.0, "stretch 4:3 bottom-right")
+    // Fit/Crop mode overloads agree with legacy boolean forms.
+    fracNear(FullscreenMath.touchFraction(1200f, 0f, 2400, 1080, 1280, 720, 1f, 0f, 0f,
+        FullscreenMath.MODE_CROP), 0.5, 0.1, "crop mode = legacy fill")
+    fracNear(FullscreenMath.touchFraction(1200f, 540f, 2400, 1080, 1280, 720, 1f, 0f, 0f,
+        FullscreenMath.MODE_FIT), 0.5, 0.5, "fit mode centre")
+
+
     println("FullscreenMathTest: $passed passed")
 }
