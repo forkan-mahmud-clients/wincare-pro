@@ -47,6 +47,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from . import __version__
 from . import file_transfer as ft
 from .connlog import log_event, recent_events
+from .discovery import DiscoveryResponder
 from .pairing import PairingManager
 from .storage import log_activity, pc_id
 from .windows_api import IS_WINDOWS, close_process, system_info, top_processes
@@ -1161,6 +1162,10 @@ class RemoteServer:
         self._cache_lock = threading.Lock()
         self.stop_requested = False
         self._last_client_mono: dict = {}
+        # UDP broadcast discovery (0.2.2): phone finds this PC with
+        # no IP typed. Identity only — no secret, token proof still
+        # happens over HTTP before the phone trusts the address.
+        self.discovery = DiscoveryResponder(port, self.identity)
 
     @property
     def elevated(self) -> bool:
@@ -1176,7 +1181,8 @@ class RemoteServer:
         ever sent to its own PC."""
         return {"server": "wincare", "version": __version__,
                 "pc_id": pc_id(), "hostname": self.hostname,
-                "lan_ip": self.lan_ip_current, "port": self.port}
+                "lan_ip": self.lan_ip_current, "port": self.port,
+                "discovery": "udp-broadcast"}
 
     def _cached(self, key, ttl, fn):
         """Short-TTL cache so status/apps polls (cpu_percent blocks
@@ -1648,6 +1654,14 @@ class RemoteServer:
         # rediscovery and the GUI address stay truthful.
         threading.Thread(target=self._monitor_ip, daemon=True,
                          name="wincare-ip-monitor").start()
+        if self.discovery.start():
+            log_event("discovery_listening",
+                      f"UDP broadcast discovery on port {self.port} "
+                      "(phone can find this PC without an IP)")
+        else:
+            log_event("discovery_failed",
+                      f"UDP discovery could not bind port {self.port}: "
+                      f"{self.discovery.error} (TCP remote unaffected)")
 
     def _monitor_ip(self) -> None:
         while self._httpd is not None and not self.stop_requested:
@@ -1663,6 +1677,7 @@ class RemoteServer:
                 self.lan_ip_current = current
 
     def stop(self) -> None:
+        self.discovery.stop()
         self.broker.stop()
         if self._httpd:
             self._httpd.shutdown()

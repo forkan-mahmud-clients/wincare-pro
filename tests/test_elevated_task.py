@@ -210,9 +210,9 @@ class ElevatedTaskTests(unittest.TestCase):
             status, True, 0.0, self_elevated=False)
         self.assertEqual(action, "ok")
 
-    def test_version_is_021(self):
+    def test_version_is_022(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.2.1")
+        self.assertEqual(__version__, "0.2.2")
 
 
 if __name__ == "__main__":

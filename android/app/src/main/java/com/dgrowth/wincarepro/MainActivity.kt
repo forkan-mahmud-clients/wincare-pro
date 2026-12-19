@@ -17,6 +17,7 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
+import android.net.wifi.WifiManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.BatteryManager
@@ -54,7 +55,10 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
@@ -384,10 +388,45 @@ class MainActivity : Activity() {
             }
         }
         c.addView(pairBtn, lp(bottom = 8))
+        val findBtn = button("🔎 Find PC automatically (no IP needed)", CARD2) {
+            status.text = "🔎 PC খুঁজছি… (searching your Wi-Fi)"
+            ioExec.execute {
+                val found = discoverPcUdp()
+                ui.post {
+                    if (found != null) {
+                        hostField.setText(found.first)
+                        portField.setText(found.second.toString())
+                        val name = found.third.optString("hostname")
+                        status.text = "🟢 PC পাওয়া গেছে: " +
+                            (if (name.isNotEmpty()) "$name — " else "") +
+                            "${found.first}:${found.second}। " +
+                            "এবার PC-র 6-digit code দিয়ে Pair & Connect চাপুন।"
+                    } else {
+                        status.text = "PC পাওয়া যায়নি। PC-তে WinCare খুলে " +
+                            "Mobile Control Turn On করুন, একই Wi-Fi-তে আছেন কিনা দেখুন। " +
+                            "(No PC found — turn on Mobile Control on the PC, same Wi-Fi.)"
+                    }
+                }
+            }
+        }
+        c.addView(findBtn, lp(bottom = 8))
         c.addView(status)
+        // Auto-find on open: the user should not have to know an IP.
+        ioExec.execute {
+            val found = discoverPcUdp(2000)
+            if (found != null) ui.post {
+                if (hostField.text.toString().trim().isEmpty() ||
+                    hostField.text.toString().trim() == host) {
+                    hostField.setText(found.first)
+                    portField.setText(found.second.toString())
+                    status.text = "🟢 PC পাওয়া গেছে: ${found.first} — " +
+                        "6-digit code দিয়ে Pair & Connect চাপুন।"
+                }
+            }
+        }
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.1 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.2 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -484,6 +523,80 @@ class MainActivity : Activity() {
     }
 
     /**
+     * UDP broadcast discovery (0.2.2): find the PC with NO IP.
+     * After the 0.2.1 update the phone sat on "PC unreachable /
+     * Reconnecting" against a stale address. Broadcast a probe;
+     * the PC replies with its public identity (no secret). Caller
+     * still proves pairing with the token over HTTP (or, on the
+     * pairing screen, the 6-digit code) before trusting it.
+     * Returns (host, port, identity) or null. Blocking — io thread.
+     */
+    private fun discoverPcUdp(timeoutMs: Int = 2500): Triple<String, Int, JSONObject>? {
+        var lock: WifiManager.MulticastLock? = null
+        var socket: DatagramSocket? = null
+        try {
+            try {
+                val wifi = applicationContext
+                    .getSystemService(WIFI_SERVICE) as WifiManager
+                lock = wifi.createMulticastLock("wincare-discovery")
+                lock.setReferenceCounted(false)
+                lock.acquire()
+            } catch (e: Exception) { /* broadcast may still work */ }
+            socket = DatagramSocket()
+            socket.broadcast = true
+            socket.soTimeout = 400
+            val probe = "WINCARE_DISCOVER v1".toByteArray(Charsets.UTF_8)
+            val targets = mutableListOf("255.255.255.255")
+            // Subnet broadcast too: some routers drop the global one.
+            val parts = host.split(".")
+            if (parts.size == 4) targets.add(
+                "${parts[0]}.${parts[1]}.${parts[2]}.255")
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var fallback: Triple<String, Int, JSONObject>? = null
+            while (System.currentTimeMillis() < deadline) {
+                for (target in targets) {
+                    try {
+                        socket.send(DatagramPacket(
+                            probe, probe.size,
+                            InetAddress.getByName(target), port))
+                    } catch (e: Exception) { /* try next */ }
+                }
+                val buf = ByteArray(4096)
+                val reply = DatagramPacket(buf, buf.size)
+                try {
+                    socket.receive(reply)
+                } catch (e: Exception) {
+                    continue  // timeout: re-broadcast until deadline
+                }
+                try {
+                    val o = JSONObject(String(
+                        reply.data, 0, reply.length, Charsets.UTF_8))
+                    if (o.optString("magic") != "WINCARE_HERE v1" ||
+                        o.optString("server") != "wincare") continue
+                    val foundHost = o.optString("lan_ip")
+                        .ifEmpty { reply.address.hostAddress ?: "" }
+                    val foundPort = o.optInt("port", port)
+                    if (foundHost.isEmpty()) continue
+                    val found = Triple(foundHost, foundPort, o)
+                    // Our own PC (pc_id match) wins immediately;
+                    // otherwise remember the first WinCare PC.
+                    if (pcId.isEmpty() || o.optString("pc_id") == pcId) {
+                        return found
+                    }
+                    if (fallback == null) fallback = found
+                } catch (e: Exception) { /* not a WinCare reply */ }
+            }
+            return fallback
+        } catch (e: Exception) {
+            return null
+        } finally {
+            try { socket?.close() } catch (e: Exception) {}
+            try { if (lock?.isHeld == true) lock.release() }
+            catch (e: Exception) {}
+        }
+    }
+
+    /**
      * PC rediscovery after an IP change (0.2.0): scan the saved
      * subnet on the saved port. Identity first WITHOUT the token;
      * only a matching WinCare PC gets the token health check, and
@@ -493,8 +606,6 @@ class MainActivity : Activity() {
      */
     private fun rediscoverPc(): Boolean {
         if (rediscovering || token.isEmpty()) return false
-        val candidates = RediscoveryLogic.candidates(host)
-        if (candidates.isEmpty()) return false
         rediscovering = true
         lastRediscoveryMs = System.currentTimeMillis()
         val oldHost = host
@@ -503,6 +614,28 @@ class MainActivity : Activity() {
                 RediscoveryLogic.searchingMessage(oldHost)
         }
         try {
+            // 0.2.2: UDP broadcast first — instant, no IP needed.
+            val udp = discoverPcUdp()
+            if (udp != null) {
+                val (hcode, hbody) = try {
+                    http("GET", udp.first, udp.second,
+                        "/api/health", null, token)
+                } catch (e: Exception) { 0 to "" }
+                if (hcode == 200) {
+                    rememberPcIdentity(udp.third)
+                    host = udp.first; port = udp.second; lastSeq = 0L
+                    prefs.edit().putString("host", host)
+                        .putInt("port", port).apply()
+                    ui.post {
+                        if (inControl) statusView?.text =
+                            "🟢 PC পাওয়া গেছে — $host, reconnect হচ্ছে…"
+                        toast("PC found at $host — reconnecting", true)
+                    }
+                    return true
+                }
+            }
+            val candidates = RediscoveryLogic.candidates(host)
+            if (candidates.isEmpty()) return false
             val pool = Executors.newFixedThreadPool(32)
             val found = java.util.concurrent.atomic.AtomicReference<String?>(null)
             val latch = java.util.concurrent.CountDownLatch(candidates.size)
@@ -600,7 +733,7 @@ class MainActivity : Activity() {
                             "এও touch কাজ করবে।"
                     }
                     code == 404 ->
-                        "PC-র WinCare আপডেট লাগবে (0.2.1) touch test-এর জন্য"
+                        "PC-র WinCare আপডেট লাগবে (0.2.2) touch test-এর জন্য"
                     else -> "⚠️ Touch test: ${o.optString("detail")
                         .ifEmpty { o.optString("reason").ifEmpty { "code $code" } }}"
                 }
@@ -831,7 +964,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.1 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.2 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -2098,7 +2231,7 @@ class MainActivity : Activity() {
                 }
                 // Oldest-first plain text for copying/sending.
                 logText = (listOf(
-                    "WinCare Pro 0.2.1 connection log — $host:$port" +
+                    "WinCare Pro 0.2.2 connection log — $host:$port" +
                         if (pcHostname.isNotEmpty()) " ($pcHostname)" else "") +
                     lines.reversed()).joinToString("\n")
                 ui.post {
@@ -2588,7 +2721,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.2.1", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.2.2", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2690,7 +2823,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.2.1 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.2.2 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }

@@ -4,7 +4,7 @@
 ; by install, upgrade or uninstall.
 
 #define AppName "WinCare Pro"
-#define AppVersion "0.2.1"
+#define AppVersion "0.2.2"
 #define AppPublisher "Forkan Mahmud"
 #define AppExe "WinCare Pro.exe"
 
@@ -48,11 +48,43 @@ Name: "{group}\WinCare Pro"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\WinCare Pro"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
-; Firewall: Private profile + LocalSubnet only, for the paired-phone server.
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""WinCare Pro Mobile Control"" dir=in action=allow protocol=TCP localport=8765 profile=private remoteip=localsubnet program=""{app}\{#AppExe}"""; Flags: runhidden; Tasks: firewall; StatusMsg: "Setting up Mobile Control firewall rule..."
+; Firewall (0.2.2): refresh rules for the CURRENT exe path every
+; install (delete + add, so no stale-path duplicates). TCP = remote,
+; UDP = broadcast discovery (phone finds PC with no IP). Private AND
+; Public profiles, LocalSubnet only: home Wi-Fi is often classified
+; Public by Windows, and a Private-only rule silently blocked the
+; phone while Mobile Control looked ON.
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""WinCare Pro Mobile Control"""; Flags: runhidden waituntilterminated; Tasks: firewall; StatusMsg: "Refreshing Mobile Control firewall rules..."
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""WinCare Pro Mobile Control"" dir=in action=allow protocol=TCP localport=8765 profile=private,public remoteip=localsubnet program=""{app}\{#AppExe}"""; Flags: runhidden waituntilterminated; Tasks: firewall; StatusMsg: "Setting up Mobile Control firewall rule..."
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""WinCare Pro Mobile Control"" dir=in action=allow protocol=UDP localport=8765 profile=private,public remoteip=localsubnet program=""{app}\{#AppExe}"""; Flags: runhidden waituntilterminated; Tasks: firewall; StatusMsg: "Setting up Mobile Control discovery rule..."
 Filename: "{app}\{#AppExe}"; Parameters: "--register-remote-task-if-wanted"; Flags: runhidden waituntilterminated; StatusMsg: "Setting up Mobile Control Administrator mode (phone touch in installer windows)..."
-Filename: "{app}\{#AppExe}"; Parameters: "--remote-watchdog"; Flags: nowait runhidden; StatusMsg: "Restoring Mobile Control background service..."
+; 0.2.2: if Mobile Control was ON, restore a VERIFIED listening
+; server (task first, immediate fallback spawn) before finishing —
+; the 0.2.1 update killed the old server and left the phone with
+; "PC unreachable / Reconnecting" because nothing checked this.
+Filename: "{app}\{#AppExe}"; Parameters: "--ensure-remote-running"; Flags: runhidden waituntilterminated; StatusMsg: "Restoring Mobile Control and verifying the phone can reach this PC..."
 Filename: "{app}\{#AppExe}"; Description: "Launch WinCare Pro"; Flags: nowait postinstall skipifsilent
+
+[Code]
+{ 0.2.2 upgrade hygiene: end the scheduled-task instance and stop
+  every old WinCare process (GUI + background server + watchdog)
+  before replacing files, so no old-version zombie keeps the exe
+  locked or holds port 8765 after the update. User data and the
+  desired_on state in %LOCALAPPDATA%\WinCarePro are untouched;
+  --ensure-remote-running above restores the server if it was ON. }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if CurStep = ssInstall then
+  begin
+    Exec('schtasks.exe', '/end /tn "WinCare Pro Mobile Control (Admin)"',
+         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('taskkill.exe', '/IM "WinCare Pro.exe" /F',
+         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(500);
+  end;
+end;
 
 [UninstallRun]
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""WinCare Pro Mobile Control"""; Flags: runhidden; RunOnceId: "RemoveFirewallRule"

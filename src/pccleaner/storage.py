@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -48,9 +50,61 @@ def data_dir() -> Path:
 
 def ensure_data_dir() -> Path:
     d = data_dir()
-    (d / "quarantine").mkdir(parents=True, exist_ok=True)
-    (d / "backups").mkdir(parents=True, exist_ok=True)
+    try:
+        (d / "quarantine").mkdir(parents=True, exist_ok=True)
+        (d / "backups").mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass  # ACL hiccup must never crash GUI/server/watchdog
     return d
+
+
+def atomic_write_text(path, text: str, retries: int = 12) -> bool:
+    """Crash-proof atomic write (0.2.2 root-cause fix).
+
+    Screenshot: watchdog died with unhandled PermissionError
+    [WinError 5] replacing remote-state.tmp -> remote-state.json
+    in %LOCALAPPDATA%\\WinCarePro — elevated watchdog vs user GUI
+    writing the same state file, target momentarily locked/ACL.
+    That dead watchdog = phone unreachable / code invalid.
+
+    Unique tmp per pid+thread+random, replace retried with
+    backoff, then a direct-write fallback, and NEVER raises:
+    state/log/settings writes must not kill the watchdog, server
+    or GUI. Returns True when the content landed."""
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    tmp = path.with_name(
+        f"{path.name}.{os.getpid()}.{threading.get_ident()}."
+        f"{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+    except OSError:
+        tmp = None
+    if tmp is not None:
+        delay = 0.02
+        for _ in range(max(1, retries)):
+            try:
+                os.replace(tmp, path)
+                return True
+            except OSError:
+                time.sleep(delay)
+                delay = min(0.5, delay * 2)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    # Fallback: direct write (not atomic, but landed > crashed).
+    for _ in range(3):
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            return True
+        except OSError:
+            time.sleep(0.05)
+    return False
 
 
 def _settings_path() -> Path:
@@ -106,17 +160,19 @@ def load_settings() -> dict:
 
 def save_settings(settings: dict) -> None:
     ensure_data_dir()
-    path = _settings_path()
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
-    os.replace(tmp, path)  # atomic: a crash mid-write cannot corrupt settings
+    atomic_write_text(_settings_path(),
+                      json.dumps(settings, indent=2))
 
 
 def log_activity(message: str) -> None:
-    ensure_data_dir()
-    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {message}\n"
-    with open(data_dir() / "activity.log", "a", encoding="utf-8") as fh:
-        fh.write(line)
+    try:
+        ensure_data_dir()
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {message}\n"
+        with open(data_dir() / "activity.log", "a",
+                  encoding="utf-8") as fh:
+            fh.write(line)
+    except Exception:
+        pass  # logging must never break the caller
 
 
 def recent_activity(limit: int = 8) -> list[str]:
@@ -144,7 +200,5 @@ def pc_id() -> str:
     except OSError:
         pass
     value = uuid.uuid4().hex
-    tmp = path.with_name(f"pc-id.{os.getpid()}.tmp")
-    tmp.write_text(value, encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_text(path, value)
     return value

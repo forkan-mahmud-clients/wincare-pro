@@ -78,6 +78,14 @@ downloads and uses all features free.
   falls back to non-elevated with a clear notice (touch then
   cannot enter Administrator windows). The UAC secure-desktop
   prompt itself still must be approved on the PC.
+  Guaranteed listening + discovery (0.2.2): Turn On and the
+  installer verify a real listening socket locally before showing
+  ON/IP/pairing code, falling back immediately (task -> watchdog
+  -> server, clearing a zombie/old-version port holder) with the
+  reason in the connection log; firewall rules are refreshed for
+  the current exe (TCP+UDP, Private+Public, LocalSubnet only);
+  the phone finds the PC by UDP broadcast with no IP typed
+  (pairing screen auto-fills the address, code still required).
   No password, no public tunnel, no link file.
 - **Send Files (phone ⇄ PC)** — two-way file transfer when the phone is
   paired: pick any files in the Android app (Send Files icon) and they land
@@ -115,9 +123,9 @@ python3 -m unittest discover -s tests -v
 ## Build
 - Windows: GitHub Actions `windows-latest` runs tests, builds the app with
   PyInstaller (PySide6 GUI), smoke-tests it, and compiles the Inno Setup
-  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.2.1.exe`.
+  installer (`installer/WinCarePro.iss`) → `WinCare Pro 0.2.2.exe`.
 - Android: `android/build.sh` (aapt2 → kotlinc → d8 → zipalign →
-  apksigner) → `WinCare Pro Mobile 0.2.1.apk`, release-signed with the
+  apksigner) → `WinCare Pro Mobile 0.2.2.apk`, release-signed with the
   keystore kept outside this public repo. CI compile-checks Android only.
 
 Design: `DESIGN_SPEC.md` + `design/`. Product plan: `PRODUCT_BLUEPRINT.md`.

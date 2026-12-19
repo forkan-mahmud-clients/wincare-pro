@@ -33,7 +33,8 @@ import time
 import uuid
 from pathlib import Path
 
-from .storage import data_dir, ensure_data_dir, log_activity
+from .storage import (atomic_write_text, data_dir,
+                      ensure_data_dir, log_activity)
 
 CODE_TTL_SECONDS = 300
 CODE_MAX_ATTEMPTS = 5
@@ -95,11 +96,10 @@ def _load_devices() -> list[dict]:
 def _save_devices(devices: list[dict]) -> None:
     ensure_data_dir()
     path = _devices_path()
-    # Unique tmp per writer so concurrent saves can never tear each other.
-    tmp = path.with_name(
-        f"devices.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(devices, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    # Resilient atomic write (unique tmp, replace retry, direct
+    # fallback, never raises): a WinError 5 here must not kill
+    # pairing/server (0.2.2 root-cause class).
+    atomic_write_text(path, json.dumps(devices, indent=2))
     try:
         stat = path.stat()
         _CACHE["key"] = (str(path), stat.st_mtime_ns, stat.st_size)

@@ -39,6 +39,24 @@ registration is declined/fails, we fall back to the non-elevated
 background process with a clear notice (touch then still cannot
 enter Administrator windows). The UAC secure-desktop prompt itself
 remains PC-only by Windows design — no program can click it.
+
+Guaranteed listening (0.2.2): after the 0.2.1 update the phone said
+"PC unreachable … Reconnecting" — the upgrade had killed the old
+server/watchdog and nothing verified that a new one was actually
+listening (schtasks /run can report success while the task does
+nothing: stale instance, wrong principal/profile, old exe path;
+the installer helper can also run under a different admin profile
+whose %LOCALAPPDATA% has no desired_on state). Turn On and the
+installer now VERIFY a listening socket + control health locally
+before showing ON/IP/code, and fall back immediately (task ->
+direct watchdog -> direct server, killing a recorded zombie/old
+-version process holding the port) with every step in the
+connection log. The task command carries the owner's data dir and
+principal explicitly, firewall rules are refreshed for the current
+exe (TCP+UDP, Private+Public, LocalSubnet only — home Wi-Fi is
+often classified Public, which silently blocked the phone), and
+the server answers UDP broadcast discovery so the phone finds the
+PC with no IP at all.
 """
 from __future__ import annotations
 
@@ -47,6 +65,7 @@ import getpass
 import json
 import os
 import secrets
+import socket
 import subprocess
 import sys
 import time
@@ -56,7 +75,8 @@ from pathlib import Path
 
 from . import __version__
 from .connlog import log_event, recent_events
-from .storage import data_dir, ensure_data_dir, load_settings
+from .storage import (atomic_write_text, data_dir,
+                      ensure_data_dir, load_settings)
 
 IS_WINDOWS = sys.platform.startswith("win")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -75,6 +95,53 @@ def is_elevated() -> bool:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
+
+
+_ACL_GRANTED: set = set()
+
+
+def _current_user_sid() -> str:
+    """SID of the interactive user running this process (Windows).
+    Recorded by the GUI before any UAC prompt so the elevated
+    helper can register the task for the OWNER — registering it
+    for a different admin account puts the watchdog in the wrong
+    profile/session and the phone never reaches it."""
+    if not IS_WINDOWS:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=0x08000000)
+        for part in (proc.stdout or "").replace('"', "").split(","):
+            part = part.strip()
+            if part.startswith("S-1-"):
+                return part
+    except Exception:
+        pass
+    return ""
+
+
+def _grant_owner_access(path) -> None:
+    """Elevated processes writing into the owner's profile can
+    leave state/token files the owner GUI cannot rewrite (ACL
+    owner = admin). Grant the recorded owner SID full control,
+    once per path per process. Best-effort, Windows+elevated only."""
+    if not IS_WINDOWS or not is_elevated():
+        return
+    key = str(path)
+    if key in _ACL_GRANTED:
+        return
+    _ACL_GRANTED.add(key)
+    try:
+        sid = read_state().get("owner_sid") or ""
+        if sid:
+            subprocess.run(
+                ["icacls", key, "/grant", f"*{sid}:(F)"],
+                capture_output=True, timeout=10,
+                creationflags=0x08000000)
+    except Exception:
+        pass
 
 
 # ------------------------------------------------------------------ state
@@ -100,7 +167,13 @@ def _state_lock():
     Windows, flock elsewhere; best-effort if locking is unavailable.
     """
     ensure_data_dir()
-    fh = open(data_dir() / "remote-state.lock", "a+b")
+    try:
+        fh = open(data_dir() / "remote-state.lock", "a+b")
+    except OSError:
+        # Lock file itself denied (elevated/user ACL): proceed
+        # unlocked rather than crash the watchdog (0.2.2).
+        yield
+        return
     try:
         try:
             if IS_WINDOWS:
@@ -143,13 +216,40 @@ def _state_lock():
         fh.close()
 
 
+_STATE_WRITE_FAIL_LOGGED = 0.0
+
+
 def write_state(**updates) -> dict:
-    with _state_lock():
+    """Merge updates into remote-state.json. NEVER raises.
+
+    Root cause (screenshot): watchdog crashed on PermissionError
+    [WinError 5] replacing remote-state.tmp -> remote-state.json
+    (elevated watchdog + user GUI, shared AppData dir). A state
+    write failure must be logged and survived — the in-memory
+    merged state is returned and the next heartbeat retries."""
+    global _STATE_WRITE_FAIL_LOGGED
+    try:
+        with _state_lock():
+            state = read_state()
+            state.update(updates)
+            ok = atomic_write_text(_state_path(),
+                                   json.dumps(state, indent=2))
+            if ok:
+                _grant_owner_access(_state_path())
+            elif time.monotonic() - _STATE_WRITE_FAIL_LOGGED > 60:
+                _STATE_WRITE_FAIL_LOGGED = time.monotonic()
+                log_event("state_write_failed",
+                          "remote-state.json could not be written "
+                          "(permission/lock); continuing, will retry "
+                          "on next heartbeat")
+            return state
+    except Exception as exc:  # last-resort guard
+        try:
+            log_event("state_write_failed", f"{type(exc).__name__}: {exc}")
+        except Exception:
+            pass
         state = read_state()
         state.update(updates)
-        tmp = _state_path().with_name(f"remote-state.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-        os.replace(tmp, _state_path())
         return state
 
 
@@ -163,9 +263,8 @@ def control_token() -> str:
     except OSError:
         pass
     token = secrets.token_urlsafe(32)
-    tmp = path.with_name(f"control.{os.getpid()}.tmp")
-    tmp.write_text(token, encoding="utf-8")
-    os.replace(tmp, path)
+    if atomic_write_text(path, token):
+        _grant_owner_access(path)
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -215,13 +314,21 @@ def pid_alive(pid) -> bool:
     return True
 
 
-def _self_command(mode: str) -> list[str]:
+def _self_command(mode: str, with_data_dir: bool = False) -> list[str]:
     """Command to re-launch this app in a background mode. Frozen exe:
-    itself + flag. Dev: python + app_entry.py + flag."""
+    itself + flag. Dev: python + app_entry.py + flag.
+
+    with_data_dir pins the owner's data dir into the command: the
+    elevated scheduled task may run under an admin profile whose
+    %LOCALAPPDATA% is a different folder with no desired_on /
+    pairing state — without this the watchdog starts, sees OFF,
+    exits, and the phone says "PC unreachable" (0.2.1 update bug).
+    """
+    extra = [f"--data-dir={data_dir()}"] if with_data_dir else []
     if getattr(sys, "frozen", False):
-        return [sys.executable, mode]
+        return [sys.executable, *extra, mode]
     entry = Path(__file__).resolve().parents[2] / "app_entry.py"
-    return [sys.executable, str(entry), mode]
+    return [sys.executable, str(entry), *extra, mode]
 
 
 def _app_root() -> Path:
@@ -420,11 +527,18 @@ def register_elevated_task(runner=None) -> tuple[bool, str]:
         return False, "not Windows"
     ensure_data_dir()
     xml_path = data_dir() / "mobile-control-task.xml"
+    state = read_state()
+    # Principal = the OWNER recorded by the GUI, not whoever the
+    # elevated helper happens to run as. Working dir = install
+    # folder of the CURRENT exe (an update must not leave the task
+    # pointing at a stale path).
+    user_id = state.get("owner_user_id") or _current_user_id()
     try:
         # schtasks /xml expects UTF-16.
         xml_path.write_text(
-            task_xml(_self_command("--remote-watchdog"),
-                     _current_user_id(), str(_app_root())),
+            task_xml(_self_command("--remote-watchdog",
+                                   with_data_dir=True),
+                     user_id, str(_app_root())),
             encoding="utf-16")
     except OSError as exc:
         return False, f"could not write task file: {exc}"
@@ -458,6 +572,205 @@ def unregister_elevated_task(runner=None) -> tuple[bool, str]:
     return False, out or f"schtasks exit {code}"
 
 
+def parse_task_status(output: str) -> dict:
+    """Pure parser for `schtasks /query /v /fo LIST` output.
+    /run reporting success proves nothing — the task may be a
+    stale already-running instance, disabled, or have failed with
+    a Last Result code. This is what the log needs."""
+    result = {}
+    for line in (output or "").splitlines():
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if key == "status":
+            result["status"] = value
+        elif key == "last run time":
+            result["last_run"] = value
+        elif key == "last result":
+            result["last_result"] = value
+        elif key == "task to run":
+            result["task_to_run"] = value
+    return result
+
+
+def task_status(runner=None) -> dict:
+    if not IS_WINDOWS and runner is None:
+        return {}
+    code, out = _schtasks(
+        ["/query", "/tn", TASK_NAME, "/v", "/fo", "LIST"], runner)
+    if code != 0:
+        return {"error": out[:200]}
+    return parse_task_status(out)
+
+
+def firewall_commands(exe_path: str, port: int = 8765) -> list[list[str]]:
+    """Refresh (delete + add) the Mobile Control firewall rules for
+    the CURRENT exe path: TCP for the remote, UDP for broadcast
+    discovery, Private AND Public profiles (home Wi-Fi is very
+    often classified Public by Windows — a Private-only rule then
+    silently blocks the phone while everything looks ON), always
+    LocalSubnet only. Pure function for tests."""
+    name = "WinCare Pro Mobile Control"
+    cmds = [["netsh", "advfirewall", "firewall", "delete", "rule",
+             f"name={name}"]]
+    for proto in ("TCP", "UDP"):
+        cmds.append(
+            ["netsh", "advfirewall", "firewall", "add", "rule",
+             f"name={name}", "dir=in", "action=allow",
+             f"protocol={proto}", f"localport={int(port)}",
+             "profile=private,public", "remoteip=localsubnet",
+             f"program={exe_path}"])
+    return cmds
+
+
+def ensure_firewall_rules(port: int = 8765, runner=None) -> bool:
+    """Apply firewall_commands (needs admin; installer / elevated
+    helper). Never raises; result is logged either way."""
+    if not IS_WINDOWS and runner is None:
+        return False
+    exe = _self_command("--remote-watchdog")[0]
+    ok = True
+    for cmd in firewall_commands(exe, port):
+        try:
+            proc = (runner or subprocess.run)(
+                cmd, capture_output=True, text=True, timeout=30,
+                creationflags=0x08000000 if IS_WINDOWS else 0)
+            # delete of a missing rule fails harmlessly.
+            if cmd[3] == "add" and proc.returncode != 0:
+                ok = False
+        except Exception:
+            ok = False
+    log_event("firewall_rules_refreshed" if ok else "firewall_rules_failed",
+              f"TCP+UDP port {port} private,public localsubnet "
+              f"program={exe}")
+    return ok
+
+
+def parse_firewall_rules(output: str) -> list[dict]:
+    """Pure parser for `netsh advfirewall firewall show rule
+    name=... verbose`. Screenshot case (0.2.2): PC GUI said
+    "Connected-ready … Administrator mode ON", paired phone
+    existed, yet phone unreachable — server listening, firewall
+    silently dropping LAN traffic (stale exe path / Private-only
+    rule on a Public-classified home Wi-Fi)."""
+    rules, current = [], {}
+    for line in (output or "").splitlines():
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if key == "rule name":
+            if current:
+                rules.append(current)
+            current = {"name": value}
+        elif key in ("enabled", "direction", "profiles", "protocol",
+                     "localport", "remoteip", "action", "program"):
+            current[key] = value
+    if current:
+        rules.append(current)
+    return rules
+
+
+def firewall_status(port: int = 8765, runner=None) -> dict:
+    """Is there an enabled allow rule for THIS exe, TCP+UDP, the
+    port, Private+Public, LocalSubnet? Returns {ok, problems,
+    rules} — GUI shows it instead of a false "Connected-ready"."""
+    if not IS_WINDOWS and runner is None:
+        return {"ok": True, "problems": [], "rules": [],
+                "note": "not Windows"}
+    exe = _self_command("--remote-watchdog")[0]
+    run = runner or subprocess.run
+    try:
+        proc = run(["netsh", "advfirewall", "firewall", "show", "rule",
+                    "name=WinCare Pro Mobile Control", "verbose"],
+                   capture_output=True, text=True, timeout=30,
+                   creationflags=0x08000000 if IS_WINDOWS else 0)
+        out = (proc.stdout or "") + (proc.stderr or "")
+    except Exception as exc:
+        return {"ok": False, "problems": [f"could not read rules: {exc}"],
+                "rules": []}
+    rules = parse_firewall_rules(out)
+    problems = []
+    for proto in ("TCP", "UDP"):
+        match = [r for r in rules
+                 if r.get("protocol", "").upper() == proto
+                 and r.get("enabled", "").lower() == "yes"
+                 and r.get("action", "").lower() == "allow"
+                 and str(port) in r.get("localport", "")
+                 and r.get("program", "").lower() == exe.lower()]
+        if not match:
+            problems.append(
+                f"no enabled {proto} allow rule for current exe "
+                f"({exe}) port {port}")
+            continue
+        profiles = match[0].get("profiles", "").lower()
+        if "private" not in profiles or "public" not in profiles:
+            problems.append(
+                f"{proto} rule profiles={match[0].get('profiles')} "
+                "(home Wi-Fi may be Public — phone blocked)")
+        if "localsubnet" not in match[0].get("remoteip", "").lower() \
+                and "local subnet" not in match[0].get("remoteip", "").lower():
+            problems.append(
+                f"{proto} rule remoteip={match[0].get('remoteip')} "
+                "(expected LocalSubnet)")
+    return {"ok": not problems, "problems": problems, "rules": rules}
+
+
+def network_profiles(runner=None) -> list[str]:
+    """Windows network categories (Private/Public) for guidance:
+    a Public home Wi-Fi + Private-only rule = unreachable phone."""
+    if not IS_WINDOWS and runner is None:
+        return []
+    run = runner or subprocess.run
+    try:
+        proc = run(["powershell", "-NoProfile", "-Command",
+                    "Get-NetConnectionProfile | "
+                    "ForEach-Object { $_.Name + '=' + $_.NetworkCategory }"],
+                   capture_output=True, text=True, timeout=30,
+                   creationflags=0x08000000 if IS_WINDOWS else 0)
+        return [ln.strip() for ln in (proc.stdout or "").splitlines()
+                if "=" in ln]
+    except Exception:
+        return []
+
+
+def ensure_shared_data_dir_acl() -> None:
+    """Elevated + user processes share %LOCALAPPDATA%\\WinCarePro.
+    Grant the recorded owner full control of the folder tree so
+    state/token/pairing writes never hit WinError 5 again.
+    Best-effort, elevated Windows only, logged."""
+    if not IS_WINDOWS or not is_elevated():
+        return
+    sid = read_state().get("owner_sid") or ""
+    if not sid:
+        return
+    try:
+        proc = subprocess.run(
+            ["icacls", str(data_dir()), "/grant",
+             f"*{sid}:(OI)(CI)F", "/T", "/C"],
+            capture_output=True, text=True, timeout=60,
+            creationflags=0x08000000)
+        log_event("data_dir_acl_shared",
+                  f"owner SID granted on {data_dir()} "
+                  f"(exit {proc.returncode})")
+    except Exception as exc:
+        log_event("data_dir_acl_failed", str(exc))
+
+
+def fix_firewall_helper() -> int:
+    """Elevated one-shot (--fix-firewall): refresh rules for the
+    current exe + port, verify, log the result."""
+    port = int(read_state().get("port") or 8765)
+    ensure_shared_data_dir_acl()
+    ensure_firewall_rules(port)
+    status = firewall_status(port)
+    log_event("firewall_fix_result",
+              f"ok={status['ok']} problems={status['problems']} "
+              f"networks={network_profiles()}")
+    return 0 if status["ok"] else 1
+
+
 def run_elevated_task(runner=None) -> tuple[bool, str]:
     """Start the task now. Starting an already-registered
     highest-privileges task for your own user needs NO UAC prompt —
@@ -467,8 +780,11 @@ def run_elevated_task(runner=None) -> tuple[bool, str]:
         return False, "not Windows"
     code, out = _schtasks(["/run", "/tn", TASK_NAME], runner)
     if code == 0:
+        status = task_status(runner)
         log_event("elevated_task_started",
-                  "Administrator-mode watchdog started via task")
+                  "Administrator-mode watchdog start requested via "
+                  f"task; status={status.get('status', '?')} "
+                  f"last_result={status.get('last_result', '?')}")
         return True, "started"
     log_event("elevated_task_start_failed",
               f"schtasks run failed ({code}): {out[:200]}")
@@ -577,20 +893,69 @@ def register_task_helper(if_wanted: bool = False) -> int:
     the task and start the watchdog. if_wanted (installer): skip
     when the user previously turned Mobile Control OFF — respect
     that choice across updates; first install registers so the
-    first Turn On needs no prompt."""
-    if if_wanted:
-        state = read_state()
-        if state and not state.get("desired_on"):
-            log_event("elevated_task_skipped",
-                      "installer: Mobile Control was OFF, task not "
-                      "re-registered")
-            return 0
+    first Turn On needs no prompt.
+
+    0.2.2: the installer helper may run under a DIFFERENT admin
+    profile whose data dir has no state at all. Re-registering
+    from there overwrote a good task with the wrong principal /
+    data dir and the phone went unreachable after the update. So:
+    no state + task already exists = keep the existing task and
+    just run it (its watchdog checks desired_on in the owner's
+    data dir, pinned in the task command)."""
+    state = read_state()
+    if if_wanted and state and not state.get("desired_on"):
+        log_event("elevated_task_skipped",
+                  "installer: Mobile Control was OFF, task not "
+                  "re-registered")
+        return 0
+    if if_wanted and not state and task_exists():
+        log_event("elevated_task_kept",
+                  "installer helper has no owner state (different "
+                  "admin profile); keeping existing task and "
+                  "starting it instead of overwriting it")
+        ensure_firewall_rules(int(state.get("port") or 8765))
+        run_elevated_task()
+        return 0
     ok, detail = register_elevated_task()
     if not ok:
         return 1
+    ensure_shared_data_dir_acl()
+    ensure_firewall_rules(int(read_state().get("port") or 8765))
     if read_state().get("desired_on"):
         run_elevated_task()
     return 0
+
+
+def ensure_remote_helper() -> int:
+    """Installer post-install entry (--ensure-remote-running):
+    if Mobile Control was ON, get a VERIFIED listening server
+    back before the installer finishes — task first, immediate
+    fallback spawn if the task does not produce a socket. This
+    is the exact moment the 0.2.1 update stranded the phone."""
+    state = read_state()
+    port = int(state.get("port") or 8765)
+    if state and not state.get("desired_on"):
+        log_event("ensure_remote_skipped",
+                  "installer: Mobile Control was OFF, nothing to restore")
+        return 0
+    if not state:
+        # Wrong-profile helper: cannot read desired_on. Running
+        # the existing task is safe — its watchdog exits at once
+        # if the owner turned Mobile Control OFF.
+        if task_exists():
+            run_elevated_task()
+            ok, detail = wait_for_listening(port, 10)
+            log_event("ensure_remote_result",
+                      f"installer (no owner state): listening={ok} {detail}")
+            return 0 if ok else 1
+        log_event("ensure_remote_skipped",
+                  "installer: no owner state and no task; first "
+                  "Turn On in the GUI will set everything up")
+        return 0
+    ok, detail = ensure_remote_running(port, prompt=False)
+    log_event("ensure_remote_result",
+              f"installer restore: listening={ok} {detail}")
+    return 0 if ok else 1
 
 
 def unregister_task_helper() -> int:
@@ -631,6 +996,139 @@ def control_status(port: int) -> dict | None:
     status, data = control_request(port, "GET", "/api/control/status",
                                    timeout=1.5)
     return data if status == 200 and data.get("ok") else None
+
+
+# ------------------------------------------------- guaranteed listening
+def verify_listening(port: int) -> tuple[bool, dict]:
+    """Is a current-version WinCare server REALLY listening?
+
+    Checks, in order: raw TCP connect to 127.0.0.1:port (socket
+    exists), unauthenticated /api/identity (it is WinCare, right
+    port), and the loopback control status (it answers as our
+    server, current version). "schtasks /run succeeded" or "a
+    process exists" proved nothing in the 0.2.1 update failure —
+    this does. Returns (ok, detail) where detail explains the
+    exact failure for the connection log."""
+    detail: dict = {"port": int(port)}
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)),
+                                      timeout=1.0):
+            detail["tcp"] = True
+    except OSError as exc:
+        detail["tcp"] = False
+        detail["error"] = f"no listening socket on {port}: {exc}"
+        return False, detail
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{int(port)}/api/identity")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            identity = json.loads(resp.read() or b"{}")
+    except Exception as exc:
+        detail["error"] = f"port {port} answers TCP but not WinCare identity: {exc}"
+        return False, detail
+    detail["identity"] = identity
+    if identity.get("server") != "wincare":
+        detail["error"] = f"port {port} held by non-WinCare service"
+        return False, detail
+    detail["version"] = identity.get("version")
+    status = control_status(int(port))
+    if status is None:
+        detail["error"] = ("identity answers but control status does "
+                           "not (zombie/foreign process on the port)")
+        return False, detail
+    detail["elevated"] = bool(status.get("elevated"))
+    detail["pid"] = status.get("pid")
+    if identity.get("version") != __version__:
+        detail["error"] = (f"old server v{identity.get('version')} "
+                           f"still holding port {port} after update")
+        return False, detail
+    return True, detail
+
+
+def wait_for_listening(port: int, timeout_s: float) -> tuple[bool, dict]:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        ok, detail = verify_listening(port)
+        if ok or time.monotonic() >= deadline:
+            return ok, detail
+        time.sleep(0.25)
+
+
+def _clear_port_holder(port: int, detail: dict) -> bool:
+    """Kill the recorded server process holding the port when it
+    is a zombie / old version (update survivor). Only ever kills
+    the pid OUR state file recorded as the server — never a
+    foreign process that happens to use the port."""
+    pid = detail.get("pid") or read_state().get("server_pid")
+    if pid and pid_alive(pid):
+        log_event("port_holder_cleared",
+                  f"killing recorded server pid {pid} holding port "
+                  f"{port}: {detail.get('error', 'not answering')}")
+        _kill_pid(pid)
+        for _ in range(20):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.25)
+        return True
+    return False
+
+
+def ensure_remote_running(port: int, prompt: bool = True,
+                          elevated_wait_s: float = 8.0,
+                          fallback_wait_s: float = 10.0) -> tuple[bool, str]:
+    """Get a verified listening server, whatever it takes.
+
+    Order: already listening -> elevated task (touch in installer
+    windows) -> direct watchdog spawn -> direct server spawn.
+    Each step is verified with verify_listening; a step that
+    produces no socket falls through IMMEDIATELY with a log line
+    instead of the GUI showing ON over a dead port. Returns
+    (ok, how) where how names the route that worked / last error.
+    """
+    port = int(port)
+    ok, detail = verify_listening(port)
+    if ok:
+        return True, f"already listening (elevated={detail.get('elevated')})"
+    if detail.get("tcp"):
+        # Something holds the port but is not a healthy current
+        # server: clear our recorded zombie/old version first.
+        _clear_port_holder(port, detail)
+    if IS_WINDOWS:
+        mode = ensure_elevated_watchdog(prompt=prompt)
+        if mode == "elevated":
+            ok, detail = wait_for_listening(port, elevated_wait_s)
+            if ok:
+                return True, "elevated task"
+            log_event("elevated_task_no_server",
+                      "task started but no listening socket after "
+                      f"{elevated_wait_s:.0f}s ({detail.get('error')}); "
+                      "falling back to direct spawn immediately")
+            if detail.get("tcp"):
+                _clear_port_holder(port, detail)
+        else:
+            log_event("elevated_task_unavailable",
+                      f"Administrator mode {mode}; starting "
+                      "non-elevated background process")
+    # Fallback 1: direct watchdog (supervises/restarts the server).
+    pid = _spawn_detached("--remote-watchdog")
+    write_state(watchdog_pid=pid)
+    log_event("watchdog_spawned", f"fallback watchdog pid {pid}")
+    ok, detail = wait_for_listening(port, fallback_wait_s)
+    if ok:
+        return True, "fallback watchdog"
+    log_event("fallback_watchdog_no_server",
+              f"watchdog pid {pid} produced no socket "
+              f"({detail.get('error')}); spawning server directly")
+    if detail.get("tcp"):
+        _clear_port_holder(port, detail)
+    # Fallback 2: direct server, no supervisor in between.
+    pid = _spawn_detached("--remote-server")
+    write_state(server_pid=pid)
+    log_event("server_spawned", f"direct server pid {pid}")
+    ok, detail = wait_for_listening(port, fallback_wait_s)
+    if ok:
+        return True, "direct server"
+    return False, detail.get("error") or "server did not start"
 
 
 # Watchdog self-healing thresholds (0.2.0). User real test: during a
@@ -718,8 +1216,15 @@ def run_server() -> int:
               f"v{__version__} elevated={is_elevated()}")
     try:
         last_ip = server.lan_ip_current
+        last_beat = 0.0
         while True:
             time.sleep(0.5)
+            if time.monotonic() - last_beat > 5:
+                # Server heartbeat: GUI/watchdog can tell a live
+                # listening server from a stale recorded pid.
+                write_state(server_seen_at=time.time(),
+                            server_pid=os.getpid())
+                last_beat = time.monotonic()
             if not read_state().get("desired_on"):
                 break
             if server.stop_requested:
@@ -766,77 +1271,85 @@ def run_watchdog() -> int:
     last_seen_write = 0.0
     try:
         while True:
-            if time.monotonic() - last_seen_write > 5:
-                write_state(watchdog_seen_at=time.time())
-                last_seen_write = time.monotonic()
-            state = read_state()
-            if not state.get("desired_on"):
-                break
-            owner = int(state.get("watchdog_pid") or 0)
-            if owner and owner != os.getpid() and pid_alive(owner):
-                # Superseded (elevated watchdog took over): exit
-                # quietly instead of fighting over the server.
-                log_event("watchdog_superseded",
-                          f"pid {os.getpid()} replaced by {owner}")
-                break
-            port = int(state.get("port") or 8765)
-            status = control_status(port)
-            now = time.monotonic()
-            if status is not None:
-                unresponsive_since = 0.0
-            elif not unresponsive_since:
-                unresponsive_since = now
-            unresponsive_for = (now - unresponsive_since
-                                if unresponsive_since else 0.0)
-            action, reason = watchdog_decision(
-                status, pid_alive(state.get("server_pid")),
-                unresponsive_for, self_elevated=is_elevated())
-            if action == "ok":
-                backoff = 1.0
-                restart_backoff = 5.0
-                time.sleep(1.0)
-                continue
-            if action == "wait":
-                # Alive but silent (install saturation): grace
-                # period, do not kill a busy server.
-                time.sleep(1.0)
-                continue
-            if now < restart_cooldown_until:
-                # Just restarted and it is failing the same way:
-                # wait out the backoff instead of restart-looping
-                # against a saturated PC. Still logged once below.
-                time.sleep(1.0)
-                continue
-            if action == "restart":
-                log_event("server_restart",
-                          f"watchdog restarting server: {reason}")
-                _kill_pid(state.get("server_pid"))
-                time.sleep(1.0)
-                unresponsive_since = 0.0
-            pid = _spawn_detached("--remote-server")
-            write_state(server_pid=pid)
-            log_event("server_spawned",
-                      f"watchdog started server pid {pid} ({reason})")
-            # Wait for it to answer before judging again.
-            answered = False
-            for _ in range(40):
-                time.sleep(0.25)
-                if server_healthy(port):
-                    answered = True
-                    backoff = 1.0
+            try:
+                if time.monotonic() - last_seen_write > 5:
+                    write_state(watchdog_seen_at=time.time())
+                    last_seen_write = time.monotonic()
+                state = read_state()
+                if not state.get("desired_on"):
                     break
-            if answered:
-                # If capture is STILL dead after this restart, the
-                # decision above will ask again — cooldown with
-                # doubling backoff (max 120 s) prevents a loop.
-                restart_cooldown_until = time.monotonic() + restart_backoff
-                restart_backoff = min(RESTART_BACKOFF_MAX_S,
-                                      restart_backoff * 2)
-            else:
-                log_event("server_restart_backoff", f"retry in {backoff:.0f}s")
-                restart_cooldown_until = time.monotonic() + backoff
-                time.sleep(backoff)
-                backoff = min(30.0, backoff * 2)
+                owner = int(state.get("watchdog_pid") or 0)
+                if owner and owner != os.getpid() and pid_alive(owner):
+                    # Superseded (elevated watchdog took over): exit
+                    # quietly instead of fighting over the server.
+                    log_event("watchdog_superseded",
+                              f"pid {os.getpid()} replaced by {owner}")
+                    break
+                port = int(state.get("port") or 8765)
+                status = control_status(port)
+                now = time.monotonic()
+                if status is not None:
+                    unresponsive_since = 0.0
+                elif not unresponsive_since:
+                    unresponsive_since = now
+                unresponsive_for = (now - unresponsive_since
+                                    if unresponsive_since else 0.0)
+                action, reason = watchdog_decision(
+                    status, pid_alive(state.get("server_pid")),
+                    unresponsive_for, self_elevated=is_elevated())
+                if action == "ok":
+                    backoff = 1.0
+                    restart_backoff = 5.0
+                    time.sleep(1.0)
+                    continue
+                if action == "wait":
+                    # Alive but silent (install saturation): grace
+                    # period, do not kill a busy server.
+                    time.sleep(1.0)
+                    continue
+                if now < restart_cooldown_until:
+                    # Just restarted and it is failing the same way:
+                    # wait out the backoff instead of restart-looping
+                    # against a saturated PC. Still logged once below.
+                    time.sleep(1.0)
+                    continue
+                if action == "restart":
+                    log_event("server_restart",
+                              f"watchdog restarting server: {reason}")
+                    _kill_pid(state.get("server_pid"))
+                    time.sleep(1.0)
+                    unresponsive_since = 0.0
+                pid = _spawn_detached("--remote-server")
+                write_state(server_pid=pid)
+                log_event("server_spawned",
+                          f"watchdog started server pid {pid} ({reason})")
+                # Wait for it to answer before judging again.
+                answered = False
+                for _ in range(40):
+                    time.sleep(0.25)
+                    if server_healthy(port):
+                        answered = True
+                        backoff = 1.0
+                        break
+                if answered:
+                    # If capture is STILL dead after this restart, the
+                    # decision above will ask again — cooldown with
+                    # doubling backoff (max 120 s) prevents a loop.
+                    restart_cooldown_until = time.monotonic() + restart_backoff
+                    restart_backoff = min(RESTART_BACKOFF_MAX_S,
+                                          restart_backoff * 2)
+                else:
+                    log_event("server_restart_backoff", f"retry in {backoff:.0f}s")
+                    restart_cooldown_until = time.monotonic() + backoff
+                    time.sleep(backoff)
+                    backoff = min(30.0, backoff * 2)
+            except Exception as exc:
+                # Never crash the watchdog (0.2.2 root cause:
+                # unhandled WinError 5 on state replace killed
+                # it, phone unreachable). Log + keep supervising.
+                log_event("watchdog_error",
+                          f"{type(exc).__name__}: {exc}")
+                time.sleep(1.0)
     finally:
         if read_state().get("watchdog_pid") == os.getpid():
             write_state(watchdog_pid=None)
@@ -891,7 +1404,9 @@ class RemoteController:
 
     @property
     def running(self) -> bool:
-        return server_healthy(self.port)
+        # Verified listening socket + identity + control health:
+        # the GUI must never show ON/IP/code over a dead port.
+        return verify_listening(self.port)[0]
 
     @property
     def elevated(self) -> bool:
@@ -902,71 +1417,34 @@ class RemoteController:
         return bool(read_state().get("server_elevated"))
 
     def start(self, prompt_elevated: bool = True) -> None:
-        write_state(desired_on=True, port=self.port)
+        """Turn On = guaranteed listening socket, or a clear error.
+
+        0.2.2: records the owner identity first (so an elevated
+        helper registers the task for THIS user/profile), then
+        ensure_remote_running tries elevated task -> fallback
+        watchdog -> direct server, verifying the socket at each
+        step. The GUI only shows ON / IP / pairing code after
+        this returns — never over a dead port (the 0.2.1 update
+        failure: ON shown, phone "PC unreachable")."""
+        write_state(desired_on=True, port=self.port,
+                    owner_user_id=_current_user_id(),
+                    owner_sid=_current_user_sid(),
+                    owner_data_dir=str(data_dir()))
         set_login_autostart(True)
-        # 0.2.1: prefer the elevated scheduled task so phone touch
-        # works inside installer/Administrator windows too. One
-        # UAC prompt at first enable (explicit Turn On only —
-        # autostart passes prompt_elevated=False and never prompts
-        # unasked); after registration, no prompt ever again.
-        # Declined/failed registration falls back to the plain
-        # background process below, with the reason in the log and
-        # the GUI showing Administrator mode OFF.
-        elevated_mode = ensure_elevated_watchdog(
-            prompt=prompt_elevated) if IS_WINDOWS else "fallback"
-        self.elevated_mode = elevated_mode
-        # Wait for the server to answer. Probing with a short timeout
-        # keeps this snappy when the port is refused (nothing up yet)
-        # and bounded when something hung holds it. If the watchdog
-        # itself died (spawn failure), respawn it once instead of
-        # waiting out the whole deadline on a corpse.
-        started_at = time.monotonic()
-        deadline = started_at + 30
-        spawned_pid = None
-        spawned_at = 0.0
-        spawns = 0
-        while True:
-            state = read_state()
-            seen = float(state.get("watchdog_seen_at") or 0)
-            watchdog_ok = pid_alive(state.get("watchdog_pid")) and \
-                time.time() - seen < 15
-            # A watchdog we just spawned gets a grace period to write
-            # its first heartbeat before we judge it dead/stale.
-            starting = spawned_pid and pid_alive(spawned_pid) and \
-                time.monotonic() - spawned_at < 10
-            # Elevated task starting / taking over: give it time
-            # before spawning a non-elevated watchdog that would
-            # fight it. Only fall back if it never shows up.
-            elevated_starting = (
-                elevated_mode == "elevated"
-                and time.monotonic() - started_at < 15)
-            if not watchdog_ok and not starting and not elevated_starting:
-                if spawns >= 2:
-                    break  # two watchdogs died: fail with the log path
-                spawned_pid = _spawn_detached("--remote-watchdog")
-                spawned_at = time.monotonic()
-                spawns += 1
-                write_state(watchdog_pid=spawned_pid)
-                log_event("watchdog_spawned",
-                          f"GUI started watchdog pid {spawned_pid}")
-            status, data = control_request(
-                self.port, "GET", "/api/control/status", timeout=0.6)
-            if status == 200 and data.get("ok"):
-                # Server up but not yet elevated while the elevated
-                # watchdog restarts it: keep waiting briefly so
-                # Turn On returns with Administrator mode really on.
-                if elevated_mode == "elevated" \
-                        and data.get("elevated") is False \
-                        and time.monotonic() - started_at < 15:
-                    pass
-                else:
-                    return
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(0.2)
+        ok, how = ensure_remote_running(
+            self.port, prompt=prompt_elevated)
+        self.elevated_mode = "elevated" if self.elevated else "fallback"
+        if ok:
+            log_event("mobile_control_on",
+                      f"verified listening on port {self.port} via {how}; "
+                      f"elevated={self.elevated}")
+            return
+        log_event("mobile_control_start_failed",
+                  f"no listening socket on port {self.port}: {how}")
         raise OSError(
-            "background server did not answer "
-            f"(see {data_dir() / 'background.log'})")
+            f"Mobile Control could not start listening on port "
+            f"{self.port}: {how} "
+            f"(see Connection log / {data_dir() / 'background.log'})")
 
     def stop(self) -> None:
         write_state(desired_on=False)
@@ -1002,6 +1480,27 @@ class RemoteController:
         _status, data = control_request(self.port, "GET",
                                        "/api/control/status", timeout=1.5)
         return data
+
+    def firewall_status(self) -> dict:
+        return firewall_status(self.port)
+
+    def fix_firewall(self) -> dict:
+        """One-click repair: elevated helper refreshes rules for
+        the current exe (TCP+UDP, Private+Public, LocalSubnet),
+        then we verify and report. Explicit user action, so the
+        one UAC prompt is expected and explained in the GUI."""
+        if IS_WINDOWS and not is_elevated():
+            launched, detail = _launch_elevated_helper("--fix-firewall")
+            if not launched:
+                log_event("firewall_fix_declined",
+                          f"UAC helper not launched: {detail}")
+                status = firewall_status(self.port)
+                status["problems"] = status["problems"] + [
+                    "Windows prompt declined — firewall not changed"]
+                return status
+        else:
+            fix_firewall_helper()
+        return firewall_status(self.port)
 
     def connection_log(self, limit: int = 30) -> list[dict]:
         return recent_events(limit)

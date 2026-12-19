@@ -1659,6 +1659,17 @@ class MainWindow(QMainWindow):
         self.admin_mode_btn.setProperty("class", "ghost")
         self.admin_mode_btn.clicked.connect(self.enable_admin_mode)
         status_card.layout().addWidget(self.admin_mode_btn)
+        # Firewall status (0.2.2): PC can look "Connected-ready"
+        # while Windows Firewall silently blocks the phone (stale
+        # exe path, Private-only rule on Public home Wi-Fi).
+        self.firewall_label = label("🧱 Firewall: —", "muted")
+        status_card.layout().addWidget(self.firewall_label)
+        self.firewall_btn = QPushButton(
+            "🧱 Fix firewall for phone (one Windows prompt)")
+        self.firewall_btn.setProperty("class", "ghost")
+        self.firewall_btn.clicked.connect(self.fix_firewall)
+        status_card.layout().addWidget(self.firewall_btn)
+        self._firewall_cache = (0.0, None)
         # Address shown three ways, clearly labelled, each copyable:
         # IP only, Port only, and the combined IP:port the phone app
         # also accepts pasted whole into its first box.
@@ -1760,6 +1771,29 @@ class MainWindow(QMainWindow):
         return page
 
     def send_files_to_phone(self):
+        if hasattr(self, "firewall_label"):
+            import time as _time
+            cached_at, cached = self._firewall_cache
+            if cached is None or _time.monotonic() - cached_at > 30:
+                try:
+                    cached = self.server.firewall_status()
+                except Exception:
+                    cached = {"ok": False,
+                              "problems": ["could not read firewall rules"]}
+                self._firewall_cache = (_time.monotonic(), cached)
+            if not IS_WINDOWS:
+                self.firewall_label.setText("🧱 Firewall: Windows only")
+                self.firewall_btn.setVisible(False)
+            elif cached.get("ok"):
+                self.firewall_label.setText(
+                    "🧱 Firewall: OK — phone allowed on home Wi-Fi "
+                    "(TCP+UDP, Private+Public, local network only)")
+                self.firewall_btn.setVisible(False)
+            else:
+                self.firewall_label.setText(
+                    "🧱 Firewall: ⚠ phone may be BLOCKED — " +
+                    "; ".join(cached.get("problems") or []))
+                self.firewall_btn.setVisible(True)
         devices = self.server.pairing.devices()
         if not devices:
             QMessageBox.information(
@@ -1887,6 +1921,27 @@ class MainWindow(QMainWindow):
                 "windows; touch cannot enter installer windows.")
         self.refresh_mobile()
 
+    def fix_firewall(self):
+        status = self.server.fix_firewall()
+        self._firewall_cache = (0.0, None)
+        if status.get("ok"):
+            QMessageBox.information(
+                self, "WinCare Pro",
+                "🧱 Firewall fixed ✓ — rules now allow this WinCare "
+                "exe on your home Wi-Fi (TCP+UDP, Private+Public, "
+                "local network only).\n\nNow open the phone app: it "
+                "should find this PC automatically (no IP needed), "
+                "or tap Pair & Connect again.")
+        else:
+            QMessageBox.warning(
+                self, "WinCare Pro",
+                "Firewall still not right:\n- " +
+                "\n- ".join(status.get("problems") or ["unknown"]) +
+                "\n\nCheck: phone and PC on the same Wi-Fi; if "
+                "Windows asks about network type, choose Private. "
+                "See Connection log below.")
+        self.refresh_mobile()
+
     def copy_text(self, text: str):
         QApplication.clipboard().setText(text)
         self.pair_label.setText(f"Copied: {text}")
@@ -1927,13 +1982,36 @@ class MainWindow(QMainWindow):
 
     def refresh_mobile(self):
         self.refresh_conn_log()
-        self.mobile_status.setText(
-            f"● Connected-ready: {lan_ip()}:{self.server.port}"
-            if self.server.running else "Server is off.")
+        # 0.2.2: ON / IP / address are shown ONLY when a listening
+        # socket is verified locally. After the 0.2.1 update the
+        # page could look ready while nothing was listening and
+        # the phone said "PC unreachable".
+        running = self.server.running
+        if running:
+            self.mobile_status.setText(
+                f"● Server listening: {lan_ip()}:{self.server.port} "
+                "(verified locally — if the phone still cannot "
+                "reach it, check the Firewall line below; the phone "
+                "can also find this PC automatically, no IP needed)")
+        else:
+            from .server_process import read_state
+            if read_state().get("desired_on"):
+                self.mobile_status.setText(
+                    "⚠ Mobile Control was ON but the server is NOT "
+                    "listening — tap Turn On to restart it "
+                    "(see Connection log below).")
+            else:
+                self.mobile_status.setText("Server is off.")
         if hasattr(self, "addr_ip"):
-            self.addr_ip.setText(lan_ip())
-            self.addr_port.setText(str(self.server.port))
-            self.addr_combined.setText(f"{lan_ip()}:{self.server.port}")
+            if running:
+                self.addr_ip.setText(lan_ip())
+                self.addr_port.setText(str(self.server.port))
+                self.addr_combined.setText(
+                    f"{lan_ip()}:{self.server.port}")
+            else:
+                self.addr_ip.setText("— (turn on first)")
+                self.addr_port.setText("—")
+                self.addr_combined.setText("—")
         self.server_btn.setText(
             "⏹ Turn Off Mobile Control" if self.server.running
             else "▶ Turn On Mobile Control")
@@ -1957,6 +2035,29 @@ class MainWindow(QMainWindow):
                     "🛡 Administrator mode: turns on with Mobile "
                     "Control (one Windows prompt, first time only)")
                 self.admin_mode_btn.setVisible(True)
+        if hasattr(self, "firewall_label"):
+            import time as _time
+            cached_at, cached = self._firewall_cache
+            if cached is None or _time.monotonic() - cached_at > 30:
+                try:
+                    cached = self.server.firewall_status()
+                except Exception:
+                    cached = {"ok": False,
+                              "problems": ["could not read firewall rules"]}
+                self._firewall_cache = (_time.monotonic(), cached)
+            if not IS_WINDOWS:
+                self.firewall_label.setText("🧱 Firewall: Windows only")
+                self.firewall_btn.setVisible(False)
+            elif cached.get("ok"):
+                self.firewall_label.setText(
+                    "🧱 Firewall: OK — phone allowed on home Wi-Fi "
+                    "(TCP+UDP, Private+Public, local network only)")
+                self.firewall_btn.setVisible(False)
+            else:
+                self.firewall_label.setText(
+                    "🧱 Firewall: ⚠ phone may be BLOCKED — " +
+                    "; ".join(cached.get("problems") or []))
+                self.firewall_btn.setVisible(True)
         devices = self.server.pairing.devices()
         if hasattr(self, "send_device_combo"):
             current = self.send_device_combo.currentText()

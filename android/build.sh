@@ -33,8 +33,8 @@ echo "Build tools: $BT"
 echo "Platform jar: $AJAR"
 APP="$HERE/app/src/main"
 OUT="$HERE/build"
-VERSION_NAME="0.2.1"
-VERSION_CODE=13
+VERSION_NAME="0.2.2"
+VERSION_CODE=14
 
 KOTLINC="${KOTLINC:-}"
 # Prefer the standalone compiler (known layout) over a distro kotlinc whose
@@ -111,7 +111,7 @@ else
   echo "Signed: DEBUG"
 fi
 
-"$BT/apksigner" verify --verbose "$APK" | head -4
-"$BT/aapt2" dump badging "$APK" | head -4
+"$BT/apksigner" verify --verbose "$APK" | sed -n "1,4p"
+"$BT/aapt2" dump badging "$APK" | sed -n "1,4p"
 ls -l "$APK"; sha256sum "$APK"
 echo "APK: $APK"

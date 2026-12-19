@@ -12,7 +12,7 @@ import os
 import threading
 import time
 
-from .storage import data_dir, ensure_data_dir
+from .storage import atomic_write_text, data_dir, ensure_data_dir
 
 _LOCK = threading.Lock()
 MAX_LINES = 600
@@ -39,10 +39,8 @@ def log_event(event: str, detail: str = "") -> None:
                 if path.stat().st_size > 512 * 1024:
                     lines = path.read_text(encoding="utf-8",
                                            errors="ignore").splitlines()
-                    tmp = path.with_name(f"connection.{os.getpid()}.tmp")
-                    tmp.write_text("\n".join(lines[-MAX_LINES:]) + "\n",
-                                   encoding="utf-8")
-                    os.replace(tmp, path)
+                    atomic_write_text(
+                        path, "\n".join(lines[-MAX_LINES:]) + "\n")
             except OSError:
                 pass
     except Exception:

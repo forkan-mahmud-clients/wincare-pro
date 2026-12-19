@@ -26,7 +26,8 @@ import threading
 import time
 from pathlib import Path
 
-from .storage import data_dir, ensure_data_dir, log_activity
+from .storage import (atomic_write_text, data_dir,
+                      ensure_data_dir, log_activity)
 
 CHUNK = 1024 * 1024                 # 1 MiB streaming buffer
 MAX_FILE_BYTES = 10 * 1024**3       # 10 GiB sanity limit per file
@@ -179,10 +180,7 @@ class OutgoingQueue:
         # Unique tmp per writer: a shared tmp path races when the GUI
         # and server queues save at the same time (same bug class as
         # the 0.1.5 pairing-store race).
-        tmp = path.with_name(
-            f"transfer_queue.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(rows, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_write_text(path, json.dumps(rows, indent=2))
 
     def _prune(self, rows: list[dict]) -> list[dict]:
         now = time.time()
