@@ -38,7 +38,8 @@ from .core import (
 )
 from .health import health_score
 from . import file_transfer as ft
-from .remote_server import RemoteServer, lan_ip
+from .remote_server import lan_ip
+from .server_process import RemoteController
 from .processes import (
     PROCESS_BADGES, annotate_processes, classify_process,
     unnecessary_processes,
@@ -379,7 +380,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = load_settings()
-        self.server = RemoteServer(port=int(self.settings.get("remote_port", 8765)))
+        self.server = RemoteController(port=int(self.settings.get("remote_port", 8765)))
         self.scan_results: list[dict] = []
         self.junk_bytes = 0
         self._workers: list[Worker] = []
@@ -1689,7 +1690,8 @@ class MainWindow(QMainWindow):
             devheader.setSectionResizeMode(col, QHeaderView.Fixed)
             self.device_table.setColumnWidth(col, width)
         lay.addWidget(self.device_table)
-        lay.addWidget(label("Safety: the server only runs while turned on here, accepts "
+        lay.addWidget(label("Safety: Mobile Control runs as a separate background process — "
+                            "closing this window does not disconnect the phone; only Turn Off stops it. It accepts "
                             "paired devices only, and every device can be revoked. "
                             "Keep it on your home Wi-Fi.", "muted"))
         # ---- two-way file transfer ----
@@ -1724,6 +1726,16 @@ class MainWindow(QMainWindow):
         self.received_list.setMaximumHeight(150)
         ft_card.layout().addWidget(self.received_list)
         lay.addWidget(ft_card)
+        log_card = card()
+        log_card.layout().addWidget(label("🧾 Connection log (why did it disconnect?)", "h2"))
+        self.conn_log_list = QListWidget()
+        self.conn_log_list.setMaximumHeight(170)
+        log_card.layout().addWidget(self.conn_log_list)
+        refresh_log_btn = QPushButton("↻ Refresh log")
+        refresh_log_btn.setProperty("class", "ghost")
+        refresh_log_btn.clicked.connect(self.refresh_conn_log)
+        log_card.layout().addWidget(refresh_log_btn)
+        lay.addWidget(log_card)
         lay.addStretch(1)
         # Live transfer progress (polled; transfer itself is never slowed).
         self._transfer_timer = QTimer(self)
@@ -1834,7 +1846,7 @@ class MainWindow(QMainWindow):
             self.toggle_server()
             if not self.server.running:
                 return
-        code = self.server.pairing.new_code()
+        code = self.server.new_pairing_code()
         self.refresh_mobile()
         self.pair_code_label.setText(f"🔢 {code}")
         self.pair_label.setText(
@@ -1843,7 +1855,16 @@ class MainWindow(QMainWindow):
             f"or paste the full address {lan_ip()}:{self.server.port} "
             "into the first box.")
 
+    def refresh_conn_log(self):
+        if not hasattr(self, "conn_log_list"):
+            return
+        self.conn_log_list.clear()
+        for row in self.server.connection_log(30):
+            self.conn_log_list.addItem(
+                f"{row.get('time','')}  {row.get('event','')}  {row.get('detail','')}")
+
     def refresh_mobile(self):
+        self.refresh_conn_log()
         self.mobile_status.setText(
             f"● Connected-ready: {lan_ip()}:{self.server.port}"
             if self.server.running else "Server is off.")
@@ -1931,7 +1952,7 @@ class MainWindow(QMainWindow):
         })
         save_settings(self.settings)
         if self.set_port.value() != self.server.port and not self.server.running:
-            self.server = RemoteServer(port=self.set_port.value())
+            self.server = RemoteController(port=self.set_port.value())
         QMessageBox.information(self, "WinCare Pro", "Settings saved.")
 
     # ------------------------------------------------------------ about
@@ -2018,8 +2039,9 @@ class MainWindow(QMainWindow):
         return page
 
     def closeEvent(self, event):
-        if self.server.running:
-            self.server.stop()
+        # 0.1.9: Mobile Control is a separate background process.
+        # Closing this window must NOT drop the phone connection;
+        # only the Turn Off button stops it.
         super().closeEvent(event)
 
 

@@ -45,6 +45,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import __version__
 from . import file_transfer as ft
+from .connlog import log_event, recent_events
 from .pairing import PairingManager
 from .storage import log_activity
 from .windows_api import IS_WINDOWS, close_process, system_info, top_processes
@@ -523,8 +524,11 @@ class FrameBroker:
 
     def _set_state_locked(self, state: str) -> None:
         if state != self._state:
+            old = self._state
             self._state = state
             self._state_since_mono = time.monotonic()
+            if state != CAPTURE_OK or old not in (CAPTURE_OK, CAPTURE_STARTING):
+                log_event("capture_state", f"{old} -> {state}")
 
     # -- capture thread ------------------------------------------------
     def _effective_profile(self):
@@ -705,6 +709,8 @@ class RemoteServer:
         self._started_mono = 0.0
         self._cache: dict = {}
         self._cache_lock = threading.Lock()
+        self.stop_requested = False
+        self._last_client_mono: dict = {}
 
     def _cached(self, key, ttl, fn):
         """Short-TTL cache so status/apps polls (cpu_percent blocks
@@ -800,12 +806,43 @@ class RemoteServer:
                 except Exception:
                     return {}
 
+            def _control_ok(self):
+                # Local control API: loopback only + token file only
+                # this Windows user can read. Never reachable from LAN.
+                if self.client_address[0] not in ("127.0.0.1", "::1"):
+                    return False
+                from .server_process import control_token
+                import secrets as _s
+                return _s.compare_digest(
+                    self.headers.get("X-WinCare-Control") or "",
+                    control_token())
+
             def do_GET(self):
                 url = urlparse(self.path)
+                if url.path == "/api/control/status":
+                    if not self._control_ok():
+                        return self._send(403, {"error": "control forbidden"})
+                    return self._send(200, {
+                        "ok": True, "version": __version__,
+                        "pid": os.getpid(), "port": outer.port,
+                        "uptime_s": int(time.monotonic() - outer._started_mono),
+                        "capture": outer.broker.health(),
+                        "transfers": outer.tracker.snapshot(),
+                        "pending": outer.outgoing.all_pending(),
+                        "log": recent_events(30),
+                    })
                 _dev, err = self._auth()
                 if err is not None:
                     return self._send(err[0], err[1])
                 if url.path == "/screen.jpg":
+                    dev_id = (_dev or {}).get("device_id", "?")
+                    now_m = time.monotonic()
+                    last = outer._last_client_mono.get(dev_id, 0)
+                    if last and now_m - last > 10:
+                        log_event("phone_reconnected",
+                                  f"{(_dev or {}).get('name','phone')} back after "
+                                  f"{int(now_m-last)}s gap")
+                    outer._last_client_mono[dev_id] = now_m
                     q = parse_qs(url.query)
                     try:
                         w = max(320, min(1920, int(q.get("w", ["1280"])[0])))
@@ -858,6 +895,9 @@ class RemoteServer:
                                         - outer._started_mono),
                         "capture": outer.broker.health(),
                     })
+                if url.path == "/api/connlog":
+                    return self._send(200, {"events": recent_events(50),
+                                            "version": __version__})
                 if url.path == "/api/status":
                     info = outer._cached("status", 2.0, system_info)
                     uptime = int(time.time() - psutil.boot_time()) if psutil else 0
@@ -931,6 +971,29 @@ class RemoteServer:
 
             def do_POST(self):
                 url = urlparse(self.path)
+                if url.path.startswith("/api/control/"):
+                    if not self._control_ok():
+                        return self._send(403, {"error": "control forbidden"})
+                    data = self._body()
+                    if url.path == "/api/control/pair-code":
+                        return self._send(200, {"code": outer.pairing.new_code()})
+                    if url.path == "/api/control/stop":
+                        outer.stop_requested = True
+                        log_event("control_stop", "stop requested by GUI")
+                        return self._send(200, {"ok": True})
+                    if url.path == "/api/control/queue-file":
+                        try:
+                            row = outer.outgoing.queue(
+                                str(data.get("path", "")),
+                                str(data.get("device_id", "")),
+                                str(data.get("device_name", "")))
+                        except (ValueError, OSError) as exc:
+                            return self._send(400, {"error": str(exc)})
+                        return self._send(200, row)
+                    if url.path == "/api/control/revoke":
+                        ok = outer.pairing.revoke(str(data.get("device_id", "")))
+                        return self._send(200, {"ok": ok})
+                    return self._send(404, {"error": "not found"})
                 if url.path == "/api/files/upload":
                     return self._upload(url)
                 data = self._body()
@@ -938,7 +1001,10 @@ class RemoteServer:
                     result = outer.pairing.pair(str(data.get("code", "")),
                                                 str(data.get("device_name", "")))
                     if result is None:
+                        log_event("pair_failed", "invalid or expired code")
                         return self._send(403, {"error": "invalid or expired code"})
+                    log_event("pair_success",
+                              str(data.get("device_name", "phone"))[:60])
                     return self._send(200, result)
                 _dev, err = self._auth()
                 if err is not None:

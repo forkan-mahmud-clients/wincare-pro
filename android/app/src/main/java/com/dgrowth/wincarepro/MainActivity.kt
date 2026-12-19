@@ -531,6 +531,9 @@ class MainActivity : Activity() {
         statusView = status
         statusCard.addView(status)
         root.addView(statusCard, lp(top = 14))
+        root.addView(button("🧾 Connection log — কেন disconnect হলো?", CARD2) {
+            showConnectionLog()
+        }, lp(top = 10))
 
         // Live screen
         val screenCard = card()
@@ -1871,6 +1874,37 @@ class MainActivity : Activity() {
             box.addView(text("No transfers yet.", 14f, false, MUTED))
         } else {
             lines.forEach { box.addView(text(it, 13f, false, MUTED), lp(bottom = 4)) }
+        }
+    }
+
+    private fun showConnectionLog() {
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.addView(header("🧾 Connection log", "PC থেকে শেষ ঘটনাগুলো"))
+        val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
+        box.addView(text("Loading…", 14f, false, MUTED))
+        root.addView(box, lp(top = 12))
+        openWindow("Connection log", "🧾", root)
+        ioExec.execute {
+            try {
+                val (code, resp) = api("GET", "/api/connlog")
+                val lines = mutableListOf<String>()
+                if (code == 200) {
+                    val arr = JSONObject(resp).optJSONArray("events")
+                    if (arr != null) for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        lines.add("${o.optString("time")}  ${o.optString("event")}  ${o.optString("detail")}")
+                    }
+                }
+                ui.post {
+                    box.removeAllViews()
+                    if (lines.isEmpty()) box.addView(text(
+                        "Log খালি / PC-র WinCare আপডেট লাগতে পারে (0.1.9+).", 14f, false, MUTED))
+                    lines.forEach { box.addView(text(it, 12f, false, MUTED), lp(bottom = 6)) }
+                }
+            } catch (e: Exception) {
+                ui.post { box.removeAllViews(); box.addView(text(
+                    "PC পাওয়া যাচ্ছে না: ${e.message ?: "network error"}", 14f, false, MUTED)) }
+            }
         }
     }
 
