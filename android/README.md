@@ -5,7 +5,7 @@ No license, no activation, no paid plan — all features unlocked for everyone.
 Pairing security stays: the phone pairs with the PC using the 6-digit code
 shown on the PC, and every request after that carries the pairing token.
 
-- Package: `com.dgrowth.wincarepro` · versionName 0.1.7 · versionCode 9
+- Package: `com.dgrowth.wincarepro` · versionName 0.1.8 · versionCode 10
 - minSdk 26, targetSdk 34, native Kotlin, single Activity, no AndroidX.
 - Dark navy (#071633) / royal blue cards / green (#22C55E) accents.
 - Home is a Windows-style desktop (in-app launcher feel only — it does NOT
@@ -54,7 +54,7 @@ passwords live **outside this repo** and must never be committed — this repo
 is public. Without that file the script falls back to a throwaway debug key
 and says so loudly.
 
-Output: `build/WinCare-Pro-0.1.7.apk`.
+Output: `build/WinCare-Pro-0.1.8.apk`.
 
 ## Server API (LAN HTTP, port 8765, JSON)
 

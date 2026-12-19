@@ -76,13 +76,11 @@ fun main() {
     expect(StreamLogic.reasonFromBody(null) ?: "", "", "null body safe")
     expect(StreamLogic.reasonFromBody("") ?: "", "", "empty body safe")
 
-    // Messages: clear Bengali + English, decide for the user.
-    check(StreamLogic.noticeMessage(StreamLogic.Notice.SECURE_DESKTOP)
-        .contains("approve")) { "secure message tells user to approve" }
-    passed++
-    check(StreamLogic.noticeMessage(StreamLogic.Notice.PC_BUSY)
-        .contains("অপেক্ষা করুন")) { "busy message in Bengali" }
-    passed++
+    // 0.1.8: short pill wording only, never a centre banner text.
+    expect(StreamLogic.noticeMessage(StreamLogic.Notice.PC_BUSY),
+        "⏳ PC busy — নিজে ফিরবে", "short busy pill")
+    expect(StreamLogic.noticeMessage(StreamLogic.Notice.SECURE_DESKTOP),
+        "🔐 PC-তে approve — নিজে ফিরবে", "short permission pill")
     expect(StreamLogic.noticeMessage(StreamLogic.Notice.NONE), "",
         "no notice, no message")
 
@@ -99,13 +97,29 @@ fun main() {
     expect(StreamLogic.shouldForceReconnect(11_000, 10_000, 0),
         false, "not stalled yet: never force")
 
-    // Pill: busy/permission notice wins over generic reconnecting.
+    // Pill: busy/permission wins once truly stale (>3s no good frame).
     expect(StreamLogic.ageLabel(20_000, 10_000, 10_000,
-        StreamLogic.Notice.SECURE_DESKTOP), "🔐 PC-তে approve করুন",
-        "secure pill beats reconnecting")
+        StreamLogic.Notice.SECURE_DESKTOP, 10_000),
+        "🔐 PC-তে approve — নিজে ফিরবে", "secure pill beats reconnecting")
     expect(StreamLogic.ageLabel(20_000, 10_000, 10_000,
-        StreamLogic.Notice.PC_BUSY), "⏳ PC busy…",
-        "busy pill beats reconnecting")
+        StreamLogic.Notice.PC_BUSY, 10_000),
+        "⏳ PC busy — নিজে ফিরবে", "busy pill beats reconnecting")
+    // Transient busy while frames flowing: no notice at all.
+    expect(StreamLogic.visibleNotice(StreamLogic.Notice.PC_BUSY,
+        12_000, 10_000), StreamLogic.Notice.NONE,
+        "busy but frame 2s old: hidden")
+    expect(StreamLogic.visibleNotice(StreamLogic.Notice.PC_BUSY,
+        13_000, 10_000), StreamLogic.Notice.NONE,
+        "exactly 3s: still hidden")
+    expect(StreamLogic.visibleNotice(StreamLogic.Notice.PC_BUSY,
+        13_001, 10_000), StreamLogic.Notice.PC_BUSY,
+        ">3s stale: pill shows")
+    expect(StreamLogic.visibleNotice(StreamLogic.Notice.SECURE_DESKTOP,
+        11_000, 10_000), StreamLogic.Notice.NONE,
+        "permission transient: hidden")
+    expect(StreamLogic.ageLabel(12_000, 11_800, 11_900,
+        StreamLogic.Notice.PC_BUSY, 11_900), "● live",
+        "frames flowing during install: live, no banner")
     expect(StreamLogic.ageLabel(20_000, 10_000, 10_000),
         "🔄 Reconnecting…", "no notice keeps old label")
 

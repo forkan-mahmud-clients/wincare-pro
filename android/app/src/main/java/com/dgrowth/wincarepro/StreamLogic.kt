@@ -84,25 +84,37 @@ object StreamLogic {
         return m?.groupValues?.get(1)
     }
 
-    /** Simple Bengali + English message; decides for the user. */
-    fun noticeMessage(notice: Notice): String = when (notice) {
-        Notice.SECURE_DESKTOP ->
-            "🔐 Windows permission screen open — PC-তে Yes/approve করুন, " +
-                "নিজে ফিরবে / approve on the PC, resumes automatically"
-        Notice.PC_BUSY ->
-            "⏳ PC busy/installing — অপেক্ষা করুন, নিজে ফিরবে / " +
-                "please wait, resumes automatically"
-        Notice.RECONNECTING ->
-            "🔄 Reconnecting… pairing is saved, no new code needed"
-        Notice.NONE -> ""
-    }
+    /**
+     * 0.1.8: notices are a SMALL bottom pill only — never a centre
+     * banner covering the live screen (user screenshot: huge
+     * "PC busy/installing" bar over a working picture). Short
+     * Bengali text, same wording everywhere (pill/status/toast).
+     */
+    fun noticeMessage(notice: Notice): String = noticePill(notice)
 
     /** Short pill text for the fullscreen frame-age label. */
     fun noticePill(notice: Notice): String = when (notice) {
-        Notice.SECURE_DESKTOP -> "🔐 PC-তে approve করুন"
-        Notice.PC_BUSY -> "⏳ PC busy…"
+        Notice.SECURE_DESKTOP -> "🔐 PC-তে approve — নিজে ফিরবে"
+        Notice.PC_BUSY -> "⏳ PC busy — নিজে ফিরবে"
         Notice.RECONNECTING -> "🔄 Reconnecting…"
         Notice.NONE -> ""
+    }
+
+    /**
+     * Show a busy/permission notice only when the picture is truly
+     * stale: no good frame response (200/304) for >[NOTICE_STALE_MS].
+     * A transient busy state while frames are still flowing (slow
+     * install, frames arriving) shows nothing at all.
+     */
+    const val NOTICE_STALE_MS = 3_000L
+
+    fun visibleNotice(notice: Notice, nowMs: Long,
+                      lastGoodFrameMs: Long): Notice {
+        if (notice != Notice.SECURE_DESKTOP &&
+            notice != Notice.PC_BUSY) return notice
+        if (lastGoodFrameMs > 0 &&
+            nowMs - lastGoodFrameMs <= NOTICE_STALE_MS) return Notice.NONE
+        return notice
     }
 
     /**
@@ -130,11 +142,13 @@ object StreamLogic {
 
     /** Subtle frame-age label, e.g. "● live", "● 0.8s", "🔄 …". */
     fun ageLabel(nowMs: Long, lastFrameMs: Long, lastAliveMs: Long,
-                 notice: Notice = Notice.NONE): String {
-        // A known busy/permission state wins over the generic
-        // reconnecting label — that is the whole point of 0.1.7.
-        if (notice == Notice.SECURE_DESKTOP || notice == Notice.PC_BUSY) {
-            return noticePill(notice)
+                 notice: Notice = Notice.NONE,
+                 lastGoodFrameMs: Long = 0L): String {
+        // Busy/permission pill only once the picture is truly stale
+        // (>3 s without a good frame); while frames flow, stay live.
+        val shown = visibleNotice(notice, nowMs, lastGoodFrameMs)
+        if (shown == Notice.SECURE_DESKTOP || shown == Notice.PC_BUSY) {
+            return noticePill(shown)
         }
         if (lastAliveMs <= 0L) return "🔄 Connecting…"
         if (isStalled(nowMs, lastAliveMs)) return "🔄 Reconnecting…"

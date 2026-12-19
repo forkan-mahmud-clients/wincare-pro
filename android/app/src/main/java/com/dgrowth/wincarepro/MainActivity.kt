@@ -131,7 +131,7 @@ class MainActivity : Activity() {
     // ---- install resilience (0.1.7) ----
     @Volatile private var streamNotice = StreamLogic.Notice.NONE
     @Volatile private var lastHealthOkMs = 0L  // last /api/health answer
-    private var fsNoticeView: TextView? = null // centre overlay (fullscreen)
+    @Volatile private var lastGoodFrameMs = 0L // last 200/304 (0.1.8 notice gate)
     private var appsBox: LinearLayout? = null
     private var launchersBox: LinearLayout? = null
     private var lastBitmap: Bitmap? = null
@@ -372,7 +372,7 @@ class MainActivity : Activity() {
         c.addView(status)
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.7 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.1.8 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -431,7 +431,6 @@ class MainActivity : Activity() {
     /** Transient disconnect: pairing stays saved, auto-reconnect runs. */
     private fun showReconnecting() {
         showStreamNotice(StreamLogic.Notice.RECONNECTING)
-        toast("Reconnecting to PC…")
     }
 
     /**
@@ -442,17 +441,17 @@ class MainActivity : Activity() {
      * the picture resumed by itself.
      */
     private fun showStreamNotice(notice: StreamLogic.Notice) {
-        val changed = notice != streamNotice
+        // 0.1.8: small bottom pill only (frame-age label), never a
+        // centre banner over the live screen, no toast. The pill
+        // itself is gated by StreamLogic.visibleNotice (>3 s stale).
         streamNotice = notice
         val msg = StreamLogic.noticeMessage(notice)
         ui.post {
             if (inControl && msg.isNotEmpty()) statusView?.text = msg
-            fsNoticeView?.let {
-                it.text = msg
-                it.visibility = if (msg.isEmpty()) View.GONE else View.VISIBLE
-            }
+            fsAgeView?.text = StreamLogic.ageLabel(
+                System.currentTimeMillis(), lastFrameMs, lastAliveMs,
+                streamNotice, lastGoodFrameMs)
         }
-        if (changed && msg.isNotEmpty()) toast(msg, true)
     }
 
     /**
@@ -646,7 +645,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.1.7 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.1.8 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -975,24 +974,6 @@ class MainActivity : Activity() {
         ageLp.leftMargin = dp(8); ageLp.bottomMargin = dp(8)
         frame.addView(age, ageLp)
 
-        // Centre notice over the last frame while the PC screen is
-        // paused (UAC permission / installing): clear Bengali +
-        // English, last frame stays visible behind it.
-        val notice = text("", 15f, true, Color.WHITE, Gravity.CENTER)
-        notice.background = rounded(Color.argb(200, 7, 22, 51), 16)
-        notice.setPadding(dp(18), dp(12), dp(18), dp(12))
-        notice.visibility = View.GONE
-        fsNoticeView = notice
-        val noticeLp = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        noticeLp.gravity = Gravity.CENTER
-        noticeLp.leftMargin = dp(24); noticeLp.rightMargin = dp(24)
-        frame.addView(notice, noticeLp)
-        if (streamNotice != StreamLogic.Notice.NONE) {
-            notice.text = StreamLogic.noticeMessage(streamNotice)
-            notice.visibility = View.VISIBLE
-        }
-
         fsKbBar = kbBar
         val kbLp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -1009,7 +990,7 @@ class MainActivity : Activity() {
         if (!fullscreenActive) return
         fullscreenActive = false
         fsHideRunnable?.let { ui.removeCallbacks(it) }
-        fsView = null; fsToolbar = null; fsKbBar = null; fsOverlay = null; fsHandle = null; fsAgeView = null; fsNoticeView = null
+        fsView = null; fsToolbar = null; fsKbBar = null; fsOverlay = null; fsHandle = null; fsAgeView = null
         fsScale = 1f; fsPanX = 0f; fsPanY = 0f
         applyImmersive(false)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -1299,6 +1280,7 @@ class MainActivity : Activity() {
         polling = true
         val gen = ++screenGeneration
         lastAliveMs = System.currentTimeMillis()
+        lastGoodFrameMs = lastAliveMs
         startWatchdog(gen)
         Thread {
             var lastStatusAt = 0L
@@ -1313,6 +1295,7 @@ class MainActivity : Activity() {
             while (polling && gen == screenGeneration) {
                 if (transferActive) {   // file transfer gets all bandwidth
                     lastAliveMs = System.currentTimeMillis()
+                    lastGoodFrameMs = lastAliveMs
                     try { Thread.sleep(500) } catch (e: InterruptedException) { break }
                     continue
                 }
@@ -1374,15 +1357,13 @@ class MainActivity : Activity() {
                             unchanged = true
                             failStreak = 0
                             lastAliveMs = System.currentTimeMillis()
+                            lastGoodFrameMs = lastAliveMs
                             lastLagMs = lastAliveMs - started
-                            val state = conn.getHeaderField("X-Capture-State")
                             conn.disconnect()
-                            if (state == "ok") {
-                                if (streamNotice != StreamLogic.Notice.NONE)
-                                    showStreamNotice(StreamLogic.Notice.NONE)
-                            } else if (state == "pc_busy") {
-                                showStreamNotice(StreamLogic.Notice.PC_BUSY)
-                            }
+                            // Picture current: hide any notice at once,
+                            // even if PC reports busy (frames flowing).
+                            if (streamNotice != StreamLogic.Notice.NONE)
+                                showStreamNotice(StreamLogic.Notice.NONE)
                         }
                         code == 200 -> {
                             buffer.reset()
@@ -1395,19 +1376,15 @@ class MainActivity : Activity() {
                             }
                             val seq = conn.getHeaderField("X-Frame-Seq")
                                 ?.toLongOrNull() ?: 0L
-                            val capState = conn.getHeaderField("X-Capture-State")
                             conn.disconnect()
                             failStreak = 0
                             lastAliveMs = System.currentTimeMillis()
+                            lastGoodFrameMs = lastAliveMs
                             lastLagMs = lastAliveMs - started
-                            // Picture is flowing again: clear the
-                            // paused notice (busy = frames still
-                            // coming, just slow during install).
-                            if (capState == "pc_busy") {
-                                showStreamNotice(StreamLogic.Notice.PC_BUSY)
-                            } else if (streamNotice != StreamLogic.Notice.NONE) {
+                            // Frames flowing: hide notice immediately,
+                            // busy or not (0.1.8).
+                            if (streamNotice != StreamLogic.Notice.NONE)
                                 showStreamNotice(StreamLogic.Notice.NONE)
-                            }
                             if (StreamLogic.acceptSeq(seq, lastSeq)) {
                                 if (seq > 0) lastSeq = seq
                                 val bytes = buffer.toByteArray()
@@ -1503,7 +1480,8 @@ class MainActivity : Activity() {
                 if (!polling || gen != screenGeneration) return
                 val now = System.currentTimeMillis()
                 fsAgeView?.text = StreamLogic.ageLabel(
-                    now, lastFrameMs, lastAliveMs, streamNotice)
+                    now, lastFrameMs, lastAliveMs, streamNotice,
+                    lastGoodFrameMs)
                 if (StreamLogic.shouldForceReconnect(
                         now, lastAliveMs, lastHealthOkMs) &&
                     watchdogForcedFor != lastAliveMs) {
@@ -2369,7 +2347,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.1.7", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.1.8", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2471,7 +2449,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.1.7 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.1.8 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }
