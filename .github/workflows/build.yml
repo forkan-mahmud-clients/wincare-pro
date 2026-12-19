@@ -44,14 +44,14 @@ jobs:
         run: |
           choco install innosetup --no-progress -y
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\WinCarePro.iss
-          if (-not (Test-Path "release\WinCare Pro 0.2.3.exe")) { throw "installer missing" }
-          Get-FileHash "release\WinCare Pro 0.2.3.exe" -Algorithm SHA256
+          if (-not (Test-Path "release\WinCare Pro 0.2.4.exe")) { throw "installer missing" }
+          Get-FileHash "release\WinCare Pro 0.2.4.exe" -Algorithm SHA256
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WinCare-Pro-0.2.3-Installer
-          path: release/WinCare Pro 0.2.3.exe
+          name: WinCare-Pro-0.2.4-Installer
+          path: release/WinCare Pro 0.2.4.exe
           retention-days: 14
 
       - name: Publish installer to GitHub Release
@@ -59,11 +59,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v0.2.3 2>$null
+          gh release view v0.2.4 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create v0.2.3 --title "WinCare Pro 0.2.3" --notes "WinCare Pro 0.2.3 - Clean, Optimize, Control. Free for everyone."
+            gh release create v0.2.4 --title "WinCare Pro 0.2.4" --notes "WinCare Pro 0.2.4 - Clean, Optimize, Control. Free for everyone."
           }
-          gh release upload v0.2.3 "release/WinCare Pro 0.2.3.exe" --clobber
+          gh release upload v0.2.4 "release/WinCare Pro 0.2.4.exe" --clobber
 
   android-compile-check:
     # Compile-check only. The release APK is signed locally with the
