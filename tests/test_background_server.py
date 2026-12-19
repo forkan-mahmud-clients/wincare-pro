@@ -3,15 +3,23 @@
 The remote server must survive the GUI dying (installer closing it,
 freeze under install load) and the watchdog must resurrect the server
 itself if killed — same pairing, no new code.
+
+Windows-CI notes (run 50486557530: 4 errors, "background server did
+not answer"): the spawned child is ``python app_entry.py --remote-*``
+with no PYTHONPATH and the package under src/, so it died on import;
+and signal.SIGKILL does not exist on Windows. These tests therefore
+spawn exactly like production (no PYTHONPATH help from the test),
+use a data dir with spaces (path quoting), and kill via the real
+cross-platform _kill_pid (taskkill on Windows).
 """
 import json
 import os
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -28,13 +36,49 @@ def free_port():
     return port
 
 
+def request_json(url, method="GET", body=None, headers=None, timeout=3):
+    """JSON request with retry on connection reset (Windows RSTs a
+    just-restarted server's first connection, WinError 10054)."""
+    last = None
+    for attempt in range(6):
+        req = urllib.request.Request(
+            url, method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"Content-Type": "application/json",
+                     "Connection": "close", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read() or b"{}")
+        except (ConnectionResetError, ConnectionAbortedError,
+                BrokenPipeError) as exc:
+            last = exc
+            time.sleep(0.15 * (attempt + 1))
+        except urllib.error.URLError as exc:
+            # Retry only a reset wrapped in URLError; a refused
+            # connection means "not up yet" and must return fast so
+            # polling loops stay responsive.
+            if not isinstance(exc.reason, (ConnectionResetError,
+                                           ConnectionAbortedError)):
+                raise
+            last = exc
+            time.sleep(0.15 * (attempt + 1))
+    raise last
+
+
 class BackgroundServerTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="wincare-bg-")
+        # Space in the path on purpose: quoting must survive it.
+        self.tmp = tempfile.mkdtemp(prefix="wincare bg ")
+        self._saved_env = {k: os.environ.get(k) for k in
+                           ("WINCARE_DATA_DIR", "WINCARE_RECEIVED_DIR",
+                            "PYTHONPATH")}
         os.environ["WINCARE_DATA_DIR"] = self.tmp
         os.environ["WINCARE_RECEIVED_DIR"] = str(Path(self.tmp) / "recv")
+        # Production spawn gets no PYTHONPATH help; neither do we.
+        os.environ.pop("PYTHONPATH", None)
         self.port = free_port()
-        # fresh module state per test
         for name in list(sys.modules):
             if name.startswith("pccleaner"):
                 del sys.modules[name]
@@ -47,31 +91,34 @@ class BackgroundServerTest(unittest.TestCase):
             self.controller.stop()
         except Exception:
             pass
-        state = self.sp.read_state()
-        for key in ("server_pid", "watchdog_pid"):
-            pid = state.get(key)
-            if pid:
-                try:
-                    os.kill(int(pid), signal.SIGKILL)
-                except Exception:
-                    pass
-        time.sleep(0.3)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            state = self.sp.read_state()
+            pids = [state.get(k) for k in ("server_pid", "watchdog_pid")]
+            if not any(self.sp.pid_alive(p) for p in pids):
+                break
+            for pid in pids:
+                if self.sp.pid_alive(pid):
+                    self.sp._kill_pid(pid)
+            time.sleep(0.2)
+        for key, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
     def _pair(self):
         code = self.controller.new_pairing_code()
-        req = urllib.request.Request(
+        status, data = request_json(
             f"http://127.0.0.1:{self.port}/api/pair", method="POST",
-            data=json.dumps({"code": code, "device_name": "Test phone"}).encode(),
-            headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return json.loads(resp.read())["token"]
+            body={"code": code, "device_name": "Test phone"})
+        self.assertEqual(status, 200, data)
+        return data["token"]
 
     def _health(self, token):
-        req = urllib.request.Request(
+        return request_json(
             f"http://127.0.0.1:{self.port}/api/health",
             headers={"Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status, json.loads(resp.read())
 
     def test_gui_death_does_not_kill_server(self):
         self.controller.start()
@@ -85,13 +132,11 @@ class BackgroundServerTest(unittest.TestCase):
         status, data = self._health(token)
         self.assertEqual(status, 200)
         self.assertTrue(data["ok"])
-        # connlog endpoint (phone view) works with same pairing
-        req = urllib.request.Request(
+        status, data = request_json(
             f"http://127.0.0.1:{self.port}/api/connlog",
             headers={"Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            events = json.loads(resp.read())["events"]
-        names = [e["event"] for e in events]
+        self.assertEqual(status, 200)
+        names = [e["event"] for e in data["events"]]
         self.assertIn("server_started", names)
         self.assertIn("pair_success", names)
 
@@ -99,8 +144,7 @@ class BackgroundServerTest(unittest.TestCase):
         self.controller.start()
         token = self._pair()
         old_pid = int(self.sp.read_state()["server_pid"])
-        os.kill(old_pid, signal.SIGKILL)
-        # Watchdog must bring it back; phone reconnects, same token.
+        self.sp._kill_pid(old_pid)  # taskkill /F on Windows
         deadline = time.time() + 30
         ok = False
         while time.time() < deadline:
@@ -109,21 +153,17 @@ class BackgroundServerTest(unittest.TestCase):
                     ok = True
                     break
             except Exception:
-                time.sleep(0.5)
+                time.sleep(0.3)
         self.assertTrue(ok, "watchdog did not restart server")
         new_pid = int(self.sp.read_state()["server_pid"])
         self.assertNotEqual(new_pid, old_pid)
 
-    def test_control_api_rejects_lan_and_bad_token(self):
+    def test_control_api_rejects_bad_token(self):
         self.controller.start()
-        req = urllib.request.Request(
+        status, _ = request_json(
             f"http://127.0.0.1:{self.port}/api/control/status",
             headers={"X-WinCare-Control": "wrong"})
-        try:
-            urllib.request.urlopen(req, timeout=5)
-            self.fail("bad control token accepted")
-        except urllib.error.HTTPError as exc:
-            self.assertEqual(exc.code, 403)
+        self.assertEqual(status, 403)
 
     def test_turn_off_stops_server_and_watchdog(self):
         self.controller.start()
@@ -131,8 +171,36 @@ class BackgroundServerTest(unittest.TestCase):
         self.controller.stop()
         deadline = time.time() + 15
         while time.time() < deadline and self.controller.running:
-            time.sleep(0.5)
+            time.sleep(0.2)
         self.assertFalse(self.controller.running)
+        # Watchdog must exit too, not linger supervising nothing.
+        deadline = time.time() + 10
+        while time.time() < deadline and self.sp.pid_alive(
+                self.sp.read_state().get("watchdog_pid")):
+            time.sleep(0.2)
+        self.assertFalse(self.sp.pid_alive(
+            self.sp.read_state().get("watchdog_pid")))
+
+    def test_entry_bootstrap_without_pythonpath(self):
+        # Exactly the CI failure: bare interpreter, no PYTHONPATH,
+        # cwd elsewhere (with a space), entry by absolute path.
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "app_entry.py"), "--version"],
+            capture_output=True, text=True, timeout=30,
+            cwd=self.tmp, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("0.1.", proc.stdout)
+
+    def test_spawn_command_and_env(self):
+        cmd = self.sp._self_command("--remote-server")
+        self.assertIsInstance(cmd, list)  # list form: no shell quoting
+        self.assertEqual(cmd[-1], "--remote-server")
+        if not getattr(sys, "frozen", False):
+            self.assertTrue(Path(cmd[1]).is_file(), cmd)
+            env = self.sp._child_env()
+            self.assertIn(str(ROOT / "src"),
+                          env["PYTHONPATH"].split(os.pathsep))
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ protocol compatible with the 0.1.8 phone.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -41,6 +42,7 @@ from .storage import data_dir, ensure_data_dir, load_settings
 IS_WINDOWS = sys.platform.startswith("win")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "WinCare Pro Mobile Control"
+_CHILDREN: dict = {}  # pid -> Popen for processes we spawned (reaping)
 
 
 # ------------------------------------------------------------------ state
@@ -56,14 +58,67 @@ def read_state() -> dict:
         return {}
 
 
-def write_state(**updates) -> dict:
+@contextlib.contextmanager
+def _state_lock():
+    """Cross-process lock around state read-modify-write.
+
+    GUI, watchdog and server all update remote-state.json; without a
+    lock one process's stale read clobbers another's fresh write (e.g.
+    desired_on/port lost -> server exits, phone drops). msvcrt on
+    Windows, flock elsewhere; best-effort if locking is unavailable.
+    """
     ensure_data_dir()
-    state = read_state()
-    state.update(updates)
-    tmp = _state_path().with_name(f"remote-state.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    os.replace(tmp, _state_path())
-    return state
+    fh = open(data_dir() / "remote-state.lock", "a+b")
+    try:
+        try:
+            if IS_WINDOWS:
+                import msvcrt
+
+                fh.seek(0)
+                if fh.read(1) == b"":
+                    fh.write(b"0")
+                    fh.flush()
+                fh.seek(0)
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break  # proceed unlocked rather than hang
+                        time.sleep(0.05)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            pass
+        yield
+    finally:
+        try:
+            if IS_WINDOWS:
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        fh.close()
+
+
+def write_state(**updates) -> dict:
+    with _state_lock():
+        state = read_state()
+        state.update(updates)
+        tmp = _state_path().with_name(f"remote-state.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        os.replace(tmp, _state_path())
+        return state
 
 
 def control_token() -> str:
@@ -93,6 +148,14 @@ def pid_alive(pid) -> bool:
         return False
     if pid <= 0:
         return False
+    child = _CHILDREN.get(pid)
+    if child is not None:
+        # poll() reaps a dead child; without it a zombie answers
+        # kill(pid, 0) forever and looks alive-but-wedged.
+        if child.poll() is not None:
+            _CHILDREN.pop(pid, None)
+            return False
+        return True
     if IS_WINDOWS:
         try:
             import ctypes
@@ -109,9 +172,15 @@ def pid_alive(pid) -> bool:
             return False
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    try:  # zombie (dead, parent has not reaped): not alive
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        if stat.rsplit(") ", 1)[-1].startswith("Z"):
+            return False
+    except OSError:
+        pass
+    return True
 
 
 def _self_command(mode: str) -> list[str]:
@@ -123,19 +192,67 @@ def _self_command(mode: str) -> list[str]:
     return [sys.executable, str(entry), mode]
 
 
+def _app_root() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+def _child_env() -> dict:
+    """Environment for background children. Unpackaged, the package is
+    in src/ and no PYTHONPATH exists (CI, dev) — without this the
+    child dies on import before answering. Frozen exe needs nothing,
+    but passing the env through keeps WINCARE_DATA_DIR etc. intact."""
+    env = dict(os.environ)
+    if not getattr(sys, "frozen", False):
+        src = str(_app_root() / "src")
+        existing = env.get("PYTHONPATH", "")
+        parts = [p for p in existing.split(os.pathsep) if p]
+        if src not in parts:
+            env["PYTHONPATH"] = os.pathsep.join([src, *parts])
+    return env
+
+
+def _background_log():
+    """Append handle for child stdout/stderr. DEVNULL hid every spawn
+    failure ('background server did not answer' with no reason); a
+    capped log in the data dir makes the next failure diagnosable."""
+    try:
+        ensure_data_dir()
+        path = data_dir() / "background.log"
+        try:
+            if path.stat().st_size > 512 * 1024:
+                path.write_bytes(path.read_bytes()[-128 * 1024:])
+        except OSError:
+            pass
+        return open(path, "ab", buffering=0)
+    except OSError:
+        return subprocess.DEVNULL
+
+
 def _spawn_detached(mode: str) -> int:
+    log = _background_log()
     kwargs: dict = {"stdin": subprocess.DEVNULL,
-                    "stdout": subprocess.DEVNULL,
-                    "stderr": subprocess.DEVNULL, "close_fds": True}
+                    "stdout": log,
+                    "stderr": log, "close_fds": True,
+                    "env": _child_env(), "cwd": str(_app_root())}
     if IS_WINDOWS:
-        # Detached + own process group + no window + below-normal
-        # priority: an installer closing the GUI, or the GUI freezing,
-        # cannot take this process down with it.
-        kwargs["creationflags"] = (0x00000008 | 0x00000200 | 0x08000000
-                                   | 0x00004000)  # DETACHED|NEW_GROUP|NO_WINDOW|BELOW_NORMAL
+        # Own process group (GUI Ctrl+C / console close cannot reach
+        # it) + no window + below-normal priority. Windows children
+        # outlive their parent by default, so an installer closing
+        # the GUI cannot take this down. DETACHED_PROCESS is NOT
+        # combined with CREATE_NO_WINDOW: the combination is ignored
+        # at best and breaks std-handle setup at worst.
+        kwargs["creationflags"] = (0x00000200 | 0x08000000
+                                   | 0x00004000)  # NEW_GROUP|NO_WINDOW|BELOW_NORMAL
     else:
         kwargs["start_new_session"] = True
-    proc = subprocess.Popen(_self_command(mode), **kwargs)
+    try:
+        proc = subprocess.Popen(_self_command(mode), **kwargs)
+        _CHILDREN[proc.pid] = proc
+    finally:
+        if log is not subprocess.DEVNULL:
+            log.close()  # child holds its own duplicated handle
     return proc.pid
 
 
@@ -226,7 +343,7 @@ def run_server() -> int:
               f"background process pid {os.getpid()} port {port} v{__version__}")
     try:
         while True:
-            time.sleep(1.0)
+            time.sleep(0.5)
             if not read_state().get("desired_on"):
                 break
             if server.stop_requested:
@@ -245,27 +362,36 @@ def run_server() -> int:
 def run_watchdog() -> int:
     _below_normal_priority()
     state = read_state()
-    if pid_alive(state.get("watchdog_pid")) and \
-            int(state.get("watchdog_pid") or 0) != os.getpid():
-        return 0  # another watchdog already supervises
-    write_state(watchdog_pid=os.getpid())
+    other = int(state.get("watchdog_pid") or 0)
+    seen = float(state.get("watchdog_seen_at") or 0)
+    if other and other != os.getpid() and pid_alive(other) \
+            and time.time() - seen < 15:
+        return 0  # another live watchdog already supervises
+    # A stale heartbeat means the recorded pid is dead, wedged, or
+    # reused by an unrelated process — take over instead of exiting
+    # and leaving Mobile Control unsupervised forever.
+    write_state(watchdog_pid=os.getpid(), watchdog_seen_at=time.time())
     log_event("watchdog_started", f"pid {os.getpid()}")
     backoff = 1.0
+    last_seen_write = 0.0
     try:
         while True:
+            if time.monotonic() - last_seen_write > 5:
+                write_state(watchdog_seen_at=time.time())
+                last_seen_write = time.monotonic()
             state = read_state()
             if not state.get("desired_on"):
                 break
             port = int(state.get("port") or 8765)
             if server_healthy(port):
                 backoff = 1.0
-                time.sleep(2.0)
+                time.sleep(1.0)
                 continue
             if pid_alive(state.get("server_pid")):
                 # Process exists but not answering yet (starting, or PC
                 # saturated by an install): give it time, don't pile up
                 # duplicate servers fighting for the port.
-                time.sleep(2.0)
+                time.sleep(1.0)
                 if server_healthy(port):
                     continue
                 # Still silent: it may be wedged. Restart it.
@@ -277,8 +403,8 @@ def run_watchdog() -> int:
             write_state(server_pid=pid)
             log_event("server_spawned", f"watchdog started server pid {pid}")
             # Wait for it to answer before judging again.
-            for _ in range(20):
-                time.sleep(0.5)
+            for _ in range(40):
+                time.sleep(0.25)
                 if server_healthy(port):
                     backoff = 1.0
                     break
@@ -294,15 +420,28 @@ def run_watchdog() -> int:
 
 
 def _kill_pid(pid) -> None:
+    """Terminate a process by pid, cross-platform. (signal.SIGKILL
+    does not exist on Windows; taskkill is the reliable route, with
+    TerminateProcess as fallback.)"""
     try:
         pid = int(pid)
     except (TypeError, ValueError):
+        return
+    if pid <= 0 or pid == os.getpid():
         return
     try:
         if IS_WINDOWS:
             subprocess.run(["taskkill", "/PID", str(pid), "/F"],
                            capture_output=True, timeout=10,
                            creationflags=0x08000000)
+            if pid_alive(pid):
+                import ctypes
+
+                kernel32 = ctypes.windll.kernel32
+                handle = kernel32.OpenProcess(0x0001, False, pid)
+                if handle:
+                    kernel32.TerminateProcess(handle, 1)
+                    kernel32.CloseHandle(handle)
         else:
             os.kill(pid, 9)
     except Exception:
@@ -331,18 +470,43 @@ class RemoteController:
     def start(self) -> None:
         write_state(desired_on=True, port=self.port)
         set_login_autostart(True)
-        state = read_state()
-        if not pid_alive(state.get("watchdog_pid")):
-            pid = _spawn_detached("--remote-watchdog")
-            write_state(watchdog_pid=pid)
-            log_event("watchdog_spawned", f"GUI started watchdog pid {pid}")
-        # Wait briefly so the GUI can show the real state.
-        for _ in range(30):
-            if self.running:
+        # Wait for the server to answer. Probing with a short timeout
+        # keeps this snappy when the port is refused (nothing up yet)
+        # and bounded when something hung holds it. If the watchdog
+        # itself died (spawn failure), respawn it once instead of
+        # waiting out the whole deadline on a corpse.
+        deadline = time.monotonic() + 20
+        spawned_pid = None
+        spawned_at = 0.0
+        spawns = 0
+        while True:
+            state = read_state()
+            seen = float(state.get("watchdog_seen_at") or 0)
+            watchdog_ok = pid_alive(state.get("watchdog_pid")) and \
+                time.time() - seen < 15
+            # A watchdog we just spawned gets a grace period to write
+            # its first heartbeat before we judge it dead/stale.
+            starting = spawned_pid and pid_alive(spawned_pid) and \
+                time.monotonic() - spawned_at < 10
+            if not watchdog_ok and not starting:
+                if spawns >= 2:
+                    break  # two watchdogs died: fail with the log path
+                spawned_pid = _spawn_detached("--remote-watchdog")
+                spawned_at = time.monotonic()
+                spawns += 1
+                write_state(watchdog_pid=spawned_pid)
+                log_event("watchdog_spawned",
+                          f"GUI started watchdog pid {spawned_pid}")
+            status, data = control_request(
+                self.port, "GET", "/api/control/status", timeout=0.6)
+            if status == 200 and data.get("ok"):
                 return
-            time.sleep(0.3)
-        if not self.running:
-            raise OSError("background server did not answer")
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        raise OSError(
+            "background server did not answer "
+            f"(see {data_dir() / 'background.log'})")
 
     def stop(self) -> None:
         write_state(desired_on=False)
