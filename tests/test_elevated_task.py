@@ -212,7 +212,7 @@ class ElevatedTaskTests(unittest.TestCase):
 
     def test_version_is_022(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.2.9")
+        self.assertEqual(__version__, "0.3.0")
 
 
 if __name__ == "__main__":

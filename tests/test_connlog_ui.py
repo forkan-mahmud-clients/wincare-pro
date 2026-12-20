@@ -1,4 +1,4 @@
-"""0.2.9 connection-log UI: the log must actually show and copy.
+"""0.3.0 connection-log UI: the log must actually show and copy.
 
 Regression: showConnectionLog() used openWindow(), which adds the
 panel to the desktop windowLayer — detached after showControl()
@@ -55,7 +55,7 @@ class AndroidLogUiTests(unittest.TestCase):
         self.assertIn("log খালি", fn)            # empty shown
         self.assertIn("PC পাওয়া যাচ্ছে না", fn)  # unreachable shown
         # Copyable text is seeded before the fetch, never empty.
-        self.assertIn('var logText = "WinCare Pro 0.2.9 connection log',
+        self.assertIn('var logText = "WinCare Pro 0.3.0 connection log',
                       fn)
 
     def test_entry_button_is_big(self):
@@ -65,10 +65,10 @@ class AndroidLogUiTests(unittest.TestCase):
 
     def test_version_029_vc21(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.2.9")
+        self.assertEqual(__version__, "0.3.0")
         build = (ROOT / "android/build.sh").read_text(encoding="utf-8")
-        self.assertIn('VERSION_NAME="0.2.9"', build)
-        self.assertIn("VERSION_CODE=21", build)
+        self.assertIn('VERSION_NAME="0.3.0"', build)
+        self.assertIn("VERSION_CODE=22", build)
 
 
 class PcLogCopyTests(unittest.TestCase):

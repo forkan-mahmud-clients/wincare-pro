@@ -70,6 +70,19 @@ live server reports elevated (connectivity fallback only after
 that, loudly logged), Administrator ON is claimed ONLY from the
 live server status (never stale state), elevation transitions are
 logged, and the installer restore verifies elevation too.
+
+Upgrade replacement (0.3.0): real log 2026-12-20 showed the phone
+on 0.2.9 while server_started said v0.2.7 elevated — an old
+background server/watchdog survived the upgrade (task
+RestartOnFailure can respawn it mid-install) and kept respawning
+the old server, so every later fix never reached the PC. Now:
+state records server/watchdog versions, a new watchdog takes over
+from (and kills) an older-version watchdog, the watchdog restarts
+an older-version server, ensure-remote kills BOTH recorded
+background processes on version mismatch before starting fresh,
+the scheduled task exe path is refreshed when stale, and the
+installer disables the task before killing processes so it cannot
+respawn during file replacement.
 """
 from __future__ import annotations
 
@@ -618,6 +631,8 @@ def parse_task_status(output: str) -> dict:
             result["last_result"] = value
         elif key == "task to run":
             result["task_to_run"] = value
+        elif key in ("run as user", "author"):
+            result.setdefault("run_as_user", value)
     return result
 
 
@@ -629,6 +644,73 @@ def task_status(runner=None) -> dict:
     if code != 0:
         return {"error": out[:200]}
     return parse_task_status(out)
+
+
+def task_exe_path(task_to_run: str) -> str:
+    """Exe path out of a schtasks "Task To Run" command line."""
+    s = (task_to_run or "").strip()
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        return s[1:end] if end > 0 else s.strip('"')
+    return s.split(" ")[0] if s else ""
+
+
+def task_data_dir(task_to_run: str) -> str:
+    """--data-dir= value pinned in the task command, if any."""
+    import re
+
+    m = re.search(r'--data-dir=(?:"([^"]+)"|(\S+))', task_to_run or "")
+    return (m.group(1) or m.group(2)) if m else ""
+
+
+def refresh_elevated_task_path(runner=None) -> tuple[bool, str]:
+    """Re-register the task when it points at a stale exe (0.3.0).
+
+    An upgrade that moved/renamed the install left the task
+    launching the OLD exe forever — the old watchdog then respawned
+    the old server (v0.2.7 in the 2026-12-20 log). Preserves the
+    pinned owner data dir + principal from the existing task.
+    Needs admin (installer/helper); caller falls back otherwise."""
+    if not IS_WINDOWS and runner is None:
+        return False, "not Windows"
+    status = task_status(runner)
+    current = _self_command("--remote-watchdog")[0]
+    existing = task_exe_path(status.get("task_to_run", ""))
+    if existing and existing.lower() == current.lower():
+        return True, "current"
+    if not existing and not task_exists(runner):
+        return False, "no task"
+    log_event("elevated_task_path_stale",
+              f"task exe {existing or '?'} != current {current}; "
+              "re-registering with current exe")
+    state = read_state()
+    user_id = (state.get("owner_user_id")
+               or status.get("run_as_user") or _current_user_id())
+    pinned = task_data_dir(status.get("task_to_run", ""))
+    cmd = [current]
+    if pinned:
+        cmd.append(f"--data-dir={pinned}")
+    elif state.get("owner_data_dir"):
+        cmd.append(f"--data-dir={state['owner_data_dir']}")
+    cmd.append("--remote-watchdog")
+    ensure_data_dir()
+    xml_path = data_dir() / "mobile-control-task.xml"
+    try:
+        xml_path.write_text(
+            task_xml(cmd, user_id, str(_app_root())), encoding="utf-16")
+    except OSError as exc:
+        return False, f"could not write task file: {exc}"
+    code, out = _schtasks(
+        ["/create", "/tn", TASK_NAME, "/xml", str(xml_path), "/f"],
+        runner)
+    if code == 0:
+        write_state(elevated_task=True)
+        log_event("elevated_task_path_refreshed",
+                  f"task now launches {current}")
+        return True, "refreshed"
+    log_event("elevated_task_path_refresh_failed",
+              f"schtasks create failed ({code}): {out[:200]}")
+    return False, out or f"schtasks exit {code}"
 
 
 def firewall_commands(exe_path: str, port: int = 8765) -> list[list[str]]:
@@ -888,7 +970,33 @@ def ensure_elevated_watchdog(prompt: bool = True) -> str:
     # elevated watchdog that is already up restarts a non-elevated
     # server elevated by itself (watchdog_decision).
     if task_exists():
+        # 0.3.0: a stale task exe path relaunches the OLD version
+        # forever. Refresh it (admin here, or one UAC helper when
+        # prompting) before running the task.
+        status = task_status()
+        current = _self_command("--remote-watchdog")[0]
+        existing = task_exe_path(status.get("task_to_run", ""))
+        if existing and existing.lower() != current.lower():
+            if is_elevated():
+                refresh_elevated_task_path()
+            elif prompt:
+                _launch_elevated_helper("--register-remote-task")
+            else:
+                log_event("elevated_task_path_stale",
+                          f"task exe {existing} != current {current} "
+                          "and autostart must not prompt; GUI Turn "
+                          "On will refresh it")
+        # Installer disables the task during upgrade (0.3.0);
+        # re-enable by re-registering before running it.
+        if (status.get("status") or "").lower() == "disabled":
+            if is_elevated():
+                register_elevated_task()
+            elif prompt:
+                _launch_elevated_helper("--register-remote-task")
         ok, _ = run_elevated_task()
+        if not ok and prompt and not is_elevated():
+            _launch_elevated_helper("--register-remote-task")
+            ok, _ = run_elevated_task()
         return "elevated" if ok else "fallback"
     if is_elevated():
         ok, _ = register_elevated_task()
@@ -948,6 +1056,8 @@ def register_task_helper(if_wanted: bool = False) -> int:
                   "admin profile); keeping existing task and "
                   "starting it instead of overwriting it")
         ensure_firewall_rules(int(state.get("port") or 8765))
+        # 0.3.0: keeping the task must not keep a stale exe path.
+        refresh_elevated_task_path()
         run_elevated_task()
         if state.get("desired_on"):
             ok, detail = wait_for_listening(
@@ -993,6 +1103,7 @@ def ensure_remote_helper() -> int:
         # the existing task is safe — its watchdog exits at once
         # if the owner turned Mobile Control OFF.
         if task_exists():
+            refresh_elevated_task_path()
             run_elevated_task()
             ok, detail = wait_for_listening(port, 10,
                                             require_elevated=True)
@@ -1125,6 +1236,7 @@ def verify_listening(port: int,
         detail["error"] = f"port {port} held by non-WinCare service"
         return False, detail
     detail["version"] = identity.get("version")
+    detail["version_mismatch"] = identity.get("version") != __version__
     status = control_status(int(port))
     if status is None:
         detail["error"] = ("identity answers but control status does "
@@ -1163,17 +1275,30 @@ def _clear_port_holder(port: int, detail: dict) -> bool:
     the pid OUR state file recorded as the server — never a
     foreign process that happens to use the port."""
     pid = detail.get("pid") or read_state().get("server_pid")
-    if pid and pid_alive(pid):
-        log_event("port_holder_cleared",
-                  f"killing recorded server pid {pid} holding port "
-                  f"{port}: {detail.get('error', 'not answering')}")
-        _kill_pid(pid)
-        for _ in range(20):
-            if not pid_alive(pid):
-                break
+    # 0.3.0: killing only the server is not enough — the surviving
+    # OLD watchdog respawns the old server within seconds (the
+    # v0.2.7 server_started loop in the real log). Kill both
+    # recorded background processes, watchdog first.
+    watchdog_pid = read_state().get("watchdog_pid")
+    killed = False
+    for label, target in (("watchdog", watchdog_pid), ("server", pid)):
+        try:
+            target = int(target)
+        except (TypeError, ValueError):
+            continue
+        if target > 0 and target != os.getpid() and pid_alive(target):
+            log_event("port_holder_cleared",
+                      f"killing recorded {label} pid {target} "
+                      f"(port {port}): "
+                      f"{detail.get('error', 'not answering')}")
+            _kill_pid(target)
+            killed = True
+    if killed:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and any(
+                pid_alive(x) for x in (watchdog_pid, pid) if x):
             time.sleep(0.25)
-        return True
-    return False
+    return killed
 
 
 def _stop_recorded_background(detail: dict | None = None) -> None:
@@ -1279,6 +1404,11 @@ def ensure_remote_running(port: int, prompt: bool = True,
     elif detail.get("tcp"):
         # Something holds the port but is not a healthy current
         # server: clear our recorded zombie/old version first.
+        if detail.get("version_mismatch"):
+            log_event("old_server_replaced",
+                      f"server v{detail.get('version')} != current "
+                      f"v{__version__}; killing old server+watchdog "
+                      "and starting the current version")
         _clear_port_holder(port, detail)
     if IS_WINDOWS and require_elevated:
         ok, detail, mode = _try_elevated_route(
@@ -1377,6 +1507,20 @@ def watchdog_decision(status: dict | None, pid_is_alive: bool,
     - Capture succeeding (even slow/pc_busy, even unchanged screen):
       ok — frame age alone never restarts a healthy capture.
     """
+    # 0.3.0: an older-version server must be replaced, never
+    # supervised forever (phone 0.2.9 vs PC server v0.2.7 log).
+    if status is not None and status.get("version") not in (None, __version__):
+        return ("restart",
+                f"old server v{status.get('version')} != current "
+                f"v{__version__}; replacing with current version")
+    # 0.3.0: consent.exe = UAC secure desktop. Capture/input are
+    # impossible by Windows design until the user approves on the
+    # PC — restarting the server cannot help and only churns.
+    capture0 = (status or {}).get("capture") or {}
+    if (capture0.get("state") == "secure_desktop"
+            or capture0.get("secure_desktop")
+            or (capture0.get("installer") or "").lower() == "consent.exe"):
+        return "ok", "UAC secure desktop (consent.exe); waiting for PC approve"
     if status is None:
         if not pid_is_alive:
             return "spawn", "server process not running"
@@ -1457,7 +1601,8 @@ def run_server() -> int:
     from .storage import pc_id
     import socket as _socket
     write_state(server_pid=os.getpid(), server_started_at=int(time.time()),
-                port=port, version=__version__, lan_ip=lan_ip(),
+                port=port, version=__version__,
+                server_version=__version__, lan_ip=lan_ip(),
                 hostname=_socket.gethostname(), pc_id=pc_id(),
                 server_elevated=is_elevated())
     _record_elevation(is_elevated(), "server started")
@@ -1474,6 +1619,7 @@ def run_server() -> int:
                 # listening server from a stale recorded pid.
                 write_state(server_seen_at=time.time(),
                             server_pid=os.getpid(),
+                            server_version=__version__,
                             server_elevated=is_elevated())
                 last_beat = time.monotonic()
             if not read_state().get("desired_on"):
@@ -1503,13 +1649,26 @@ def run_watchdog() -> int:
     # one (the old one sees watchdog_pid change and exits). Two
     # watchdogs at the same level: first live one wins.
     takeover = is_elevated() and not state.get("watchdog_elevated")
+    # 0.3.0: a NEW watchdog replaces an OLDER-version watchdog
+    # even at the same elevation — otherwise the old watchdog
+    # supervises/respawns the old server forever after upgrade.
+    old_version = state.get("watchdog_version") not in (None, __version__)
+    if old_version:
+        takeover = True
     if other and other != os.getpid() and pid_alive(other) \
             and time.time() - seen < 15 and not takeover:
         return 0  # another live watchdog already supervises
+    if takeover and other and other != os.getpid() and pid_alive(other):
+        log_event("old_watchdog_replaced",
+                  f"killing old watchdog pid {other} "
+                  f"(v{state.get('watchdog_version')}) so current "
+                  f"v{__version__} watchdog supervises")
+        _kill_pid(other)
     # A stale heartbeat means the recorded pid is dead, wedged, or
     # reused by an unrelated process — take over instead of exiting
     # and leaving Mobile Control unsupervised forever.
     write_state(watchdog_pid=os.getpid(), watchdog_seen_at=time.time(),
+                watchdog_version=__version__,
                 watchdog_elevated=is_elevated())
     log_event("elevation_state_changed",
               f"watchdog elevated={is_elevated()} "
@@ -1530,10 +1689,17 @@ def run_watchdog() -> int:
             try:
                 if time.monotonic() - last_seen_write > 5:
                     write_state(watchdog_seen_at=time.time(),
+                                watchdog_version=__version__,
                                 watchdog_elevated=is_elevated())
                     last_seen_write = time.monotonic()
                 state = read_state()
                 if not state.get("desired_on"):
+                    break
+                if state.get("watchdog_version") not in (None, __version__) \
+                        and int(state.get("watchdog_pid") or 0) != os.getpid():
+                    log_event("watchdog_superseded",
+                              f"v{__version__} watchdog replaced by "
+                              f"v{state.get('watchdog_version')}")
                     break
                 owner = int(state.get("watchdog_pid") or 0)
                 if owner and owner != os.getpid() and pid_alive(owner):

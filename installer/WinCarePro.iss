@@ -4,7 +4,7 @@
 ; by install, upgrade or uninstall.
 
 #define AppName "WinCare Pro"
-#define AppVersion "0.2.9"
+#define AppVersion "0.3.0"
 #define AppPublisher "Forkan Mahmud"
 #define AppExe "WinCare Pro.exe"
 
@@ -78,8 +78,20 @@ var
 begin
   if CurStep = ssInstall then
   begin
+    { 0.3.0: DISABLE the task first. Its RestartOnFailure could
+      respawn the OLD watchdog/server mid-install (real log:
+      server_started v0.2.7 after upgrading), locking files and
+      leaving the old version serving the phone. The post-install
+      --register-remote-task-if-wanted re-creates/enables it with
+      the current exe path. }
+    Exec('schtasks.exe', '/change /tn "WinCare Pro Mobile Control (Admin)" /disable',
+         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('schtasks.exe', '/end /tn "WinCare Pro Mobile Control (Admin)"',
          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('taskkill.exe', '/IM "WinCare Pro.exe" /F',
+         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(700);
+    { Second pass: anything respawned between end and kill. }
     Exec('taskkill.exe', '/IM "WinCare Pro.exe" /F',
          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(500);

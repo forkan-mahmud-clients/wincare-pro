@@ -94,7 +94,7 @@ object StreamLogic {
 
     /** Short pill text for the fullscreen frame-age label. */
     fun noticePill(notice: Notice): String = when (notice) {
-        Notice.SECURE_DESKTOP -> "🔐 PC-তে approve — নিজে ফিরবে"
+        Notice.SECURE_DESKTOP -> "🔐 PC-তে approve করুন — UAC screen মোবাইলে আসবে না"
         Notice.PC_BUSY -> "⏳ PC busy — নিজে ফিরবে"
         Notice.RECONNECTING -> "🔄 Reconnecting…"
         Notice.NONE -> ""

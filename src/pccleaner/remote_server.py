@@ -314,6 +314,49 @@ def _input_structs():
     return MOUSEINPUT, KEYBDINPUT, HARDWAREINPUT, INPUT
 
 
+_CONSENT_CACHE = {"at": 0.0, "running": False}
+
+
+def consent_running() -> bool:
+    """True while consent.exe (the UAC prompt) is running (0.3.0).
+
+    Real log 2026-12-20: install_mode_on consent.exe, yet capture
+    reported capture_failed and input SetCursorPos/SendInput were
+    refused with fg unknown — the UAC prompt was on the secure
+    desktop, which no program can capture or click. OpenInputDesktop
+    alone did not prove it (name unreadable from the background
+    server), so consent.exe presence is the reliable signal.
+    Cached 1 s: input/capture paths call this per command/frame."""
+    if not IS_WINDOWS or psutil is None:
+        return False
+    now = time.monotonic()
+    if now - _CONSENT_CACHE["at"] < 1.0:
+        return bool(_CONSENT_CACHE["running"])
+    running = False
+    try:
+        for proc in psutil.process_iter(["name"]):
+            try:
+                if (proc.info.get("name") or "").lower() == "consent.exe":
+                    running = True
+                    break
+            except Exception:
+                continue
+    except Exception:
+        running = False
+    _CONSENT_CACHE.update(at=now, running=running)
+    return running
+
+
+def secure_desktop_active(desktop: str | None = None) -> bool:
+    """UAC secure desktop showing? consent.exe OR non-Default
+    input desktop. Either signal alone is enough (0.3.0)."""
+    if consent_running():
+        return True
+    if desktop is None:
+        desktop = input_desktop_name()
+    return desktop is not None and desktop.lower() != "default"
+
+
 class InputInjector:
     """Mouse/keyboard injection via SendInput on Windows; no-op elsewhere.
 
@@ -502,6 +545,16 @@ class InputInjector:
             f"blocked={bool(info.get('blocked'))}")
 
     def _check_blocked(self) -> dict:
+        # 0.3.0: during consent.exe every injection is refused by
+        # Windows (secure desktop). Say that plainly instead of
+        # set_cursor_failed/send_input_failed with fg unknown.
+        if IS_WINDOWS and secure_desktop_active():
+            raise InputBlocked(
+                "secure_desktop",
+                "Windows permission (UAC) screen is open on the PC; "
+                "it cannot be seen or tapped from the phone — "
+                "approve it on the PC, touch resumes by itself",
+                foreground=self.foreground_info())
         info = self.foreground_info()
         if info.get("blocked"):
             name = info.get("process") or info.get("title") or "app"
@@ -548,6 +601,12 @@ class InputInjector:
         if not IS_WINDOWS:
             result["reason"] = "not_windows"
             result["detail"] = "input injection is Windows-only"
+            return result
+        if secure_desktop_active():
+            result["blocked"] = True
+            result["reason"] = "secure_desktop"
+            result["detail"] = ("Windows permission (UAC) screen is "
+                                "open; approve it on the PC")
             return result
         before = self.cursor_pos()
         result["before"] = list(before) if before else None
@@ -697,6 +756,7 @@ class InputInjector:
     def move_to(self, fx, fy):
         if not self.available:
             return
+        self._check_blocked()
         w, h = self.screen_size()
         x = int(max(0.0, min(1.0, fx)) * (w - 1))
         y = int(max(0.0, min(1.0, fy)) * (h - 1))
@@ -713,6 +773,7 @@ class InputInjector:
     def move_by(self, fdx, fdy):
         if not self.available:
             return
+        self._check_blocked()
         w, h = self.screen_size()
         pt = self._POINT()
         self._user32.GetCursorPos(self._ctypes.byref(pt))
@@ -1066,7 +1127,7 @@ def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
     sub-threshold changes such as a lone cursor move.
     """
     desktop = input_desktop_name()
-    if desktop is not None and desktop.lower() != "default":
+    if secure_desktop_active(desktop):
         # UAC prompt / lock screen on the secure desktop: capture is
         # impossible by Windows design until the user approves on
         # the PC. Report it honestly instead of serving a stale
@@ -1079,6 +1140,12 @@ def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
     try:
         img = _grab_image(Image, ImageGrab)
     except CaptureUnavailable:
+        # 0.3.0 real log: grab raised capture_failed while
+        # consent.exe held the secure desktop, so the watchdog
+        # restart-looped a healthy server. Consent/unreadable
+        # desktop + grab failure = secure_desktop, not failure.
+        if IS_WINDOWS and (desktop is None or consent_running()):
+            raise CaptureUnavailable(CAPTURE_SECURE)
         raise
     except Exception:
         # A grab failure while the desktop name is unreadable is
@@ -1325,6 +1392,7 @@ class FrameBroker:
         with self._cond:
             return {"install_mode": self._install_mode,
                     "installer": self._installer_name,
+                    "secure_desktop": self._installer_name.lower() == "consent.exe",
                     "install_for_ms": int((time.monotonic()-self._install_since_mono)*1000) if self._install_mode and self._install_since_mono else 0}
 
     def stop(self) -> None:
@@ -1470,8 +1538,15 @@ class FrameBroker:
         answers fast even while an install saturates the PC."""
         now = time.monotonic()
         with self._cond:
+            # 0.3.0: consent.exe installer + capture_failed is the
+            # UAC secure desktop, whatever the grab path reported.
+            state = self._state
+            if (self._installer_name.lower() == "consent.exe"
+                    and state == CAPTURE_FAILED):
+                state = CAPTURE_SECURE
             return {
-                "state": self._state,
+                "state": state,
+                "secure_desktop": state == CAPTURE_SECURE,
                 "seq": self._seq,
                 "frame_age_ms": (max(0, int((now - self._ts_mono) * 1000))
                                  if self._ts_mono else None),
@@ -1587,6 +1662,9 @@ class FrameBroker:
             elapsed = now - started
             with self._cond:
                 self._last_checked_mono = now
+                if (failure == CAPTURE_FAILED
+                        and self._installer_name.lower() == "consent.exe"):
+                    failure = CAPTURE_SECURE
                 if failure is not None:
                     self._capture_errors += 1
                     self._consecutive_failures += 1
@@ -1936,6 +2014,8 @@ class RemoteServer:
                             "seq": health["seq"],
                             "install_mode": health.get("install_mode", False),
                             "installer": health.get("installer", ""),
+                            "secure_desktop": health.get("secure_desktop", False),
+                            "version": __version__,
                         }, headers={"X-Capture-State": health["state"],
                                     "X-Frame-Seq": health["seq"],
                                     "X-Install-Mode": "1" if health.get("install_mode") else "0",
@@ -1980,13 +2060,14 @@ class RemoteServer:
                     _inst = outer.broker.install_info()
                     if _inst["install_mode"]:
                         return self._send(200, {
-                            "host": outer.hostname, "install_mode": True,
+                            "host": outer.hostname, "version": __version__,
+                            "install_mode": True,
                             "installer": _inst["installer"],
                             "paused": "status paused during install"})
                     info = outer._cached("status", 2.0, system_info)
                     uptime = int(time.time() - psutil.boot_time()) if psutil else 0
                     return self._send(200, {
-                        "host": outer.hostname,
+                        "host": outer.hostname, "version": __version__,
                         "pc_id": pc_id(),
                         "lan_ip": outer.lan_ip_current,
                         "battery": info.get("battery_percent"),

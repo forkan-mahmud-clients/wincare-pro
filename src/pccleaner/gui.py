@@ -1941,7 +1941,7 @@ class MainWindow(QMainWindow):
         self.conn_log_list.setSelectionMode(
             QListWidget.SelectionMode.ExtendedSelection)
         log_card.layout().addWidget(self.conn_log_list)
-        # 0.2.9: status lives IN the log card (the old feedback went
+        # 0.3.0: status lives IN the log card (the old feedback went
         # to pair_label far up the page, so Copy looked dead), and
         # Copy is a big green button, not a faint ghost button.
         self.conn_log_status = label(

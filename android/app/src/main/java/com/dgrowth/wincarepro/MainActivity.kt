@@ -88,6 +88,7 @@ class MainActivity : Activity() {
         private val RED = Color.parseColor("#DC2626")
         private val MUTED = Color.parseColor("#B9C7E8")
         private const val PREFS = "wincare"
+        const val APP_VERSION = "0.3.0"
     }
 
     private lateinit var prefs: SharedPreferences
@@ -145,6 +146,7 @@ class MainActivity : Activity() {
     @Volatile private var lastRediscoveryMs = 0L
     @Volatile private var rediscovering = false
     @Volatile private var lastInputBlockedToastAt = 0L
+    @Volatile private var pcVersion = ""
     @Volatile private var installMode = false
     @Volatile private var installerName = ""
     private var appsBox: LinearLayout? = null
@@ -242,7 +244,7 @@ class MainActivity : Activity() {
         return b
     }
 
-    /** Large, unmistakable tap target (0.2.9 log buttons). */
+    /** Large, unmistakable tap target (0.3.0 log buttons). */
     private fun bigButton(label: String, color: Int = BLUE,
                           onClick: () -> Unit): Button {
         val b = button(label, color, onClick)
@@ -442,7 +444,7 @@ class MainActivity : Activity() {
         }
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.9 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.3.0 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -525,8 +527,31 @@ class MainActivity : Activity() {
     }
 
     /** Remember which PC is ours (rediscovery identity, 0.2.0). */
+    /** 0.3.0 version handshake: phone 0.2.9 vs PC server v0.2.7
+     * in the real log — old PC background server survived upgrade
+     * and no fix reached the PC. Warn clearly, every time. */
+    private fun versionMismatchMessage(): String =
+        if (pcVersion.isNotEmpty() && pcVersion != APP_VERSION)
+            "⚠ PC-তে পুরনো WinCare v$pcVersion চলছে, মোবাইলে " +
+                "v$APP_VERSION — PC-তেও v$APP_VERSION install করুন, " +
+                "নাহলে touch/install ঠিক হবে না"
+        else ""
+
+    private fun notePcVersion(obj: JSONObject?) {
+        val v = obj?.optString("version", "") ?: ""
+        if (v.isEmpty() || v == pcVersion) return
+        pcVersion = v
+        val msg = versionMismatchMessage()
+        if (msg.isNotEmpty()) ui.post {
+            if (inControl) statusView?.text = msg
+            fsAgeView?.text = msg
+            toast(msg, true)
+        }
+    }
+
     private fun rememberPcIdentity(obj: JSONObject?) {
         if (obj == null) return
+        notePcVersion(obj)
         val id = obj.optString("pc_id", "")
         val name = obj.optString("hostname", "")
         var changed = false
@@ -803,10 +828,15 @@ class MainActivity : Activity() {
                     lastHealthOkMs = System.currentTimeMillis()
                     try { rememberPcIdentity(JSONObject(body ?: "")) }
                     catch (e: Exception) { }
-                    val state = try {
+                    val cap = try {
                         JSONObject(body ?: "").optJSONObject("capture")
-                            ?.optString("state")
                     } catch (e: Exception) { null }
+                    // 0.3.0: consent.exe = UAC secure desktop even
+                    // if an old PC build calls it capture_failed.
+                    val state = if (cap?.optString("installer")
+                            ?.lowercase() == "consent.exe" ||
+                        cap?.optBoolean("secure_desktop") == true)
+                        "secure_desktop" else cap?.optString("state")
                     val notice = StreamLogic.noticeForReason(state)
                     // Alive but state ok/unknown while screen failed:
                     // still patient — the PC is there, just busy.
@@ -841,12 +871,18 @@ class MainActivity : Activity() {
                         // 0.2.8 touch retry: busy/timeout during
                         // install retries once automatically.
                         if (retry == 0 && reason != "foreground_elevated" &&
+                            reason != "secure_desktop" &&
                             path in setOf("/api/click", "/api/key", "/api/type")) {
                             Thread.sleep(700)
                             send(path, body, label, retry = 1)
                             return@execute
                         }
-                        val msg = if (reason == "foreground_elevated")
+                        val msg = if (reason == "secure_desktop")
+                            "🔐 PC-তে approve করুন — Windows " +
+                                "permission (UAC) screen মোবাইলে " +
+                                "দেখা/touch করা যায় না, approve " +
+                                "হলেই touch নিজে ফিরবে"
+                        else if (reason == "foreground_elevated")
                             "🔐 সামনের app Administrator হিসেবে " +
                                 "চলছে। PC-তে WinCare-এর Administrator " +
                                 "mode ON করুন (একবার prompt) — তাহলে " +
@@ -1009,7 +1045,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.9 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.3.0 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -2265,7 +2301,7 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Connection log (0.2.9 rewrite).
+     * Connection log (0.3.0 rewrite).
      *
      * Root cause of "nothing shows, cannot click/copy": this used to
      * call openWindow(), which adds the panel to the desktop's
@@ -2300,7 +2336,7 @@ class MainActivity : Activity() {
         // Copyable text is never empty: before/without a fetch it
         // already holds a header (+ the error), so the buttons
         // below always have something real to copy/share.
-        var logText = "WinCare Pro 0.2.9 connection log — $host:$port" +
+        var logText = "WinCare Pro 0.3.0 connection log — $host:$port" +
             if (pcHostname.isNotEmpty()) " ($pcHostname)" else ""
         var loading = false
 
@@ -2341,7 +2377,7 @@ class MainActivity : Activity() {
                 loading = true
                 status.text = "⏳ Log লোড হচ্ছে…"
                 ioExec.execute {
-                    val headerLine = "WinCare Pro 0.2.9 connection log — $host:$port" +
+                    val headerLine = "WinCare Pro 0.3.0 connection log — $host:$port" +
                         if (pcHostname.isNotEmpty()) " ($pcHostname)" else ""
                     var statusMsg: String
                     var bodyText: String
@@ -2357,7 +2393,7 @@ class MainActivity : Activity() {
                             }
                             if (lines.isEmpty()) {
                                 statusMsg = "⚠ PC সাড়া দিয়েছে, কিন্তু log খালি। " +
-                                    "PC-তে WinCare 0.2.9 চালু করে আবার Refresh চাপুন।"
+                                    "PC-তে WinCare 0.3.0 চালু করে আবার Refresh চাপুন।"
                                 bodyText = headerLine + "\n(Log খালি — PC থেকে কোনো ঘটনা আসেনি।)"
                             } else {
                                 // API is newest-first; read oldest-first.
@@ -2678,7 +2714,7 @@ class MainActivity : Activity() {
     private fun openWindow(title: String, icon: String, body: LinearLayout) {
         val layer = windowLayer
         if (layer == null || !layer.isAttachedToWindow) {
-            // 0.2.9: control/fullscreen replace the content view, so
+            // 0.3.0: control/fullscreen replace the content view, so
             // the desktop window layer can be detached. Building on
             // it showed nothing and took no taps (the connection-log
             // bug) — fall back to a real full screen instead.
@@ -2883,7 +2919,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.2.9", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.3.0", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2985,7 +3021,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.2.9 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.3.0 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }
