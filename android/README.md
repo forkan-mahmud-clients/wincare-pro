@@ -5,7 +5,7 @@ No license, no activation, no paid plan — all features unlocked for everyone.
 Pairing security stays: the phone pairs with the PC using the 6-digit code
 shown on the PC, and every request after that carries the pairing token.
 
-- Package: `com.dgrowth.wincarepro` · versionName 0.3.0 · versionCode 22
+- Package: `com.dgrowth.wincarepro` · versionName 0.3.1 · versionCode 23
 - minSdk 26, targetSdk 34, native Kotlin, single Activity, no AndroidX.
 - Dark navy (#071633) / royal blue cards / green (#22C55E) accents.
 - Home is a Windows-style desktop (in-app launcher feel only — it does NOT

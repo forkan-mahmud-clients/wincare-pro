@@ -107,6 +107,7 @@ INTEGRITY_RIDS = {
 }
 INTEGRITY_MEDIUM = 0x2000
 INTEGRITY_HIGH = 0x3000
+INTEGRITY_SYSTEM = 0x4000
 
 
 def integrity_level_name(rid) -> str:
@@ -274,6 +275,35 @@ def _process_token_info(pid: int) -> dict:
     except Exception as exc:
         info["error"] = f"token:{exc}"
         return info
+
+
+def is_system_integrity(rid) -> bool:
+    """SYSTEM integrity (0.3.1 service agent). Only a SYSTEM
+    process in the console session may attach to the Winlogon
+    secure desktop — Administrator (High) cannot, which is why
+    the scheduled-task mode still needed a PC approve for UAC."""
+    return rid is not None and int(rid) >= INTEGRITY_SYSTEM
+
+
+_SELF_SYSTEM_CACHE = {"value": None}
+
+
+def self_is_system() -> bool:
+    """This server process runs as SYSTEM (service agent)."""
+    if _SELF_SYSTEM_CACHE["value"] is None:
+        info = _process_token_info(os.getpid())
+        if info.get("integrity_rid") is not None:
+            _SELF_SYSTEM_CACHE["value"] = is_system_integrity(
+                info["integrity_rid"])
+        else:
+            return False
+    return bool(_SELF_SYSTEM_CACHE["value"])
+
+
+def can_capture_secure_desktop() -> bool:
+    """UAC/lock screen capturable+clickable from the phone:
+    true only for the SYSTEM service agent (AnyDesk model)."""
+    return IS_WINDOWS and self_is_system()
 
 
 def _process_elevated(pid: int) -> bool | None:
@@ -481,6 +511,7 @@ class InputInjector:
             pass
         if not IS_WINDOWS:
             return info
+        attach_thread_to_input_desktop()
         try:
             import ctypes
             from ctypes import wintypes
@@ -548,7 +579,8 @@ class InputInjector:
         # 0.3.0: during consent.exe every injection is refused by
         # Windows (secure desktop). Say that plainly instead of
         # set_cursor_failed/send_input_failed with fg unknown.
-        if IS_WINDOWS and secure_desktop_active():
+        if IS_WINDOWS and secure_desktop_active() \
+                and not can_capture_secure_desktop():
             raise InputBlocked(
                 "secure_desktop",
                 "Windows permission (UAC) screen is open on the PC; "
@@ -580,6 +612,8 @@ class InputInjector:
         info = self.foreground_info()
         pos = self.cursor_pos()
         return {"available": self.available,
+                "system": self_is_system(),
+                "can_secure_desktop": can_capture_secure_desktop(),
                 "cursor": list(pos) if pos else None,
                 "screen": list(self.screen_size()) if IS_WINDOWS else None,
                 "foreground": info,
@@ -602,7 +636,7 @@ class InputInjector:
             result["reason"] = "not_windows"
             result["detail"] = "input injection is Windows-only"
             return result
-        if secure_desktop_active():
+        if secure_desktop_active() and not can_capture_secure_desktop():
             result["blocked"] = True
             result["reason"] = "secure_desktop"
             result["detail"] = ("Windows permission (UAC) screen is "
@@ -668,24 +702,14 @@ class InputInjector:
             if self._wts is not None:
                 diag["console_session"] = int(
                     self._wts.WTSGetActiveConsoleSessionId())
-            # DESKTOP_ALL_ACCESS-ish: GENERIC_ALL
-            hdesk = self._user32.OpenInputDesktop(0, False, 0x10000000)
-            if not hdesk:
+            # 0.3.1: shared attach keeps the desktop handle
+            # thread-locally; SYSTEM agent lands on Winlogon
+            # during UAC, everyone else on Default.
+            diag["attached"] = attach_thread_to_input_desktop()
+            if not diag["attached"]:
                 diag["error"] = ctypes.get_last_error()
-                diag["attached"] = False
-            else:
-                try:
-                    cur = self._user32.GetThreadDesktop(
-                        self._kernel32.GetCurrentThreadId())
-                    if cur != hdesk:
-                        ok = self._user32.SetThreadDesktop(hdesk)
-                        diag["attached"] = bool(ok)
-                        if not ok:
-                            diag["error"] = ctypes.get_last_error()
-                    else:
-                        diag["attached"] = True
-                finally:
-                    self._user32.CloseDesktop(hdesk)
+            diag["desktop"] = input_desktop_name()
+            diag["system"] = self_is_system()
         except Exception as exc:
             diag["attached"] = False
             diag["error"] = str(exc)[:80]
@@ -1085,7 +1109,63 @@ def _grab_gdi(Image):
         user32.ReleaseDC(0, screen_dc)
 
 
-def _grab_image(Image, ImageGrab):
+_DESKTOP_TLS = threading.local()
+
+
+def attach_thread_to_input_desktop() -> bool:
+    """Attach THIS thread to the current input desktop (0.3.1).
+
+    The capture/input threads of the SYSTEM service agent start
+    on winsta0\\default; when UAC switches input to Winlogon,
+    BitBlt/SendInput from a Default-desktop thread see/inject
+    nothing. OpenInputDesktop + SetThreadDesktop moves the
+    thread to whichever desktop has input (Default normally,
+    Winlogon during UAC/lock). Only SYSTEM may open Winlogon;
+    for other tokens this fails harmlessly and callers fall
+    back to the old secure_desktop pause. The desktop handle is
+    kept thread-locally (closing it under the thread can detach
+    it); a changed desktop replaces the cached handle."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.OpenInputDesktop.argtypes = [wintypes.DWORD,
+                                            wintypes.BOOL,
+                                            wintypes.DWORD]
+        user32.OpenInputDesktop.restype = wintypes.HANDLE
+        user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+        user32.SetThreadDesktop.restype = wintypes.BOOL
+        user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+        user32.GetThreadDesktop.restype = wintypes.HANDLE
+        user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+        user32.CloseDesktop.restype = wintypes.BOOL
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        # GENERIC_ALL: capture (read) + input (write) on Winlogon
+        # needs more than DESKTOP_READOBJECTS for a SYSTEM token.
+        hdesk = user32.OpenInputDesktop(0, False, 0x10000000)
+        if not hdesk:
+            return False
+        cur = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        if cur == hdesk:
+            user32.CloseDesktop(hdesk)
+            return True
+        if not user32.SetThreadDesktop(hdesk):
+            user32.CloseDesktop(hdesk)
+            return False
+        old = getattr(_DESKTOP_TLS, "handle", None)
+        _DESKTOP_TLS.handle = hdesk
+        if old:
+            user32.CloseDesktop(old)
+        return True
+    except Exception:
+        return False
+
+
+def _grab_image(Image, ImageGrab, prefer_gdi: bool = False):
     """Primary ImageGrab, then fresh-handle fallbacks (0.2.0).
 
     Display mode changes, UAC desktop switches and installer
@@ -1093,7 +1173,12 @@ def _grab_image(Image, ImageGrab):
     works. Try each in turn; only give up when all fail.
     """
     errors = []
-    for attempt in ("grab", "grab_all", "gdi"):
+    # Secure desktop (SYSTEM agent): GDI BitBlt from the thread
+    # attached to Winlogon is the reliable path; PIL ImageGrab
+    # may still resolve the Default desktop DC.
+    attempts = (("gdi", "grab", "grab_all") if prefer_gdi
+                else ("grab", "grab_all", "gdi"))
+    for attempt in attempts:
         try:
             if attempt == "grab":
                 return ImageGrab.grab()
@@ -1127,24 +1212,36 @@ def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
     sub-threshold changes such as a lone cursor move.
     """
     desktop = input_desktop_name()
-    if secure_desktop_active(desktop):
-        # UAC prompt / lock screen on the secure desktop: capture is
-        # impossible by Windows design until the user approves on
-        # the PC. Report it honestly instead of serving a stale
-        # frame that looks frozen.
+    secure = secure_desktop_active(desktop)
+    if secure and not can_capture_secure_desktop():
+        # UAC prompt / lock screen on the secure desktop: capture
+        # is impossible for a non-SYSTEM program until the user
+        # approves on the PC. Report it honestly instead of
+        # serving a stale frame that looks frozen. The SYSTEM
+        # service agent (0.3.1) falls through and captures the
+        # Winlogon desktop like AnyDesk.
         raise CaptureUnavailable(CAPTURE_SECURE)
+    if IS_WINDOWS:
+        # Follow the input desktop every frame: Default normally,
+        # Winlogon during UAC/lock (SYSTEM agent only succeeds
+        # there). Cheap when already attached.
+        attach_thread_to_input_desktop()
     try:
         from PIL import Image, ImageGrab
     except Exception:
         raise CaptureUnavailable(CAPTURE_FAILED)
     try:
-        img = _grab_image(Image, ImageGrab)
+        img = _grab_image(Image, ImageGrab, prefer_gdi=secure)
     except CaptureUnavailable:
         # 0.3.0 real log: grab raised capture_failed while
         # consent.exe held the secure desktop, so the watchdog
         # restart-looped a healthy server. Consent/unreadable
         # desktop + grab failure = secure_desktop, not failure.
-        if IS_WINDOWS and (desktop is None or consent_running()):
+        # SYSTEM agent: a grab failure on Winlogon is a REAL
+        # failure (capture_failed) so health/log say so instead
+        # of pretending a PC approve is needed.
+        if IS_WINDOWS and not can_capture_secure_desktop() and \
+                (desktop is None or consent_running()):
             raise CaptureUnavailable(CAPTURE_SECURE)
         raise
     except Exception:
@@ -1173,7 +1270,8 @@ def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
             except Exception:
                 pass
     thumb = img.resize((80, 45) if cheap else (160, 90), Image.BILINEAR).convert("L").tobytes()
-    if (IS_WINDOWS and desktop is None and prev_thumb is not None
+    if (IS_WINDOWS and not can_capture_secure_desktop()
+            and desktop is None and prev_thumb is not None
             and max(thumb) <= 8 and max(prev_thumb) > 8):
         # Sudden all-black frame and the input desktop cannot be
         # read: the secure desktop (UAC) taking over presents
@@ -1392,7 +1490,11 @@ class FrameBroker:
         with self._cond:
             return {"install_mode": self._install_mode,
                     "installer": self._installer_name,
-                    "secure_desktop": self._installer_name.lower() == "consent.exe",
+                    "secure_desktop": (
+                        self._installer_name.lower() == "consent.exe"
+                        and not can_capture_secure_desktop()),
+                    "system": self_is_system(),
+                    "can_secure_desktop": can_capture_secure_desktop(),
                     "install_for_ms": int((time.monotonic()-self._install_since_mono)*1000) if self._install_mode and self._install_since_mono else 0}
 
     def stop(self) -> None:
@@ -1542,7 +1644,8 @@ class FrameBroker:
             # UAC secure desktop, whatever the grab path reported.
             state = self._state
             if (self._installer_name.lower() == "consent.exe"
-                    and state == CAPTURE_FAILED):
+                    and state == CAPTURE_FAILED
+                    and not can_capture_secure_desktop()):
                 state = CAPTURE_SECURE
             return {
                 "state": state,
@@ -1663,7 +1766,8 @@ class FrameBroker:
             with self._cond:
                 self._last_checked_mono = now
                 if (failure == CAPTURE_FAILED
-                        and self._installer_name.lower() == "consent.exe"):
+                        and self._installer_name.lower() == "consent.exe"
+                        and not can_capture_secure_desktop()):
                     failure = CAPTURE_SECURE
                 if failure is not None:
                     self._capture_errors += 1
@@ -1831,7 +1935,17 @@ class RemoteServer:
         """Administrator mode (0.2.1): True when this server runs
         elevated via the scheduled task, so phone touch/keyboard
         reaches installer and other Administrator windows too."""
-        return bool(self.injector.self_elevated())
+        return bool(self.injector.self_elevated() or self.system)
+
+    @property
+    def system(self) -> bool:
+        """SYSTEM service agent (0.3.1): can capture/click the
+        UAC secure desktop, AnyDesk-style."""
+        return self_is_system()
+
+    @property
+    def service_mode(self) -> bool:
+        return self.system
 
     def identity(self) -> dict:
         """Who this PC is, for phone rediscovery after an IP change.
@@ -1841,6 +1955,9 @@ class RemoteServer:
         return {"server": "wincare", "version": __version__,
                 "pc_id": pc_id(), "hostname": self.hostname,
                 "lan_ip": self.lan_ip_current, "port": self.port,
+                "system": self.system,
+                "service_mode": self.service_mode,
+                "can_secure_desktop": can_capture_secure_desktop(),
                 "discovery": "udp-broadcast"}
 
     def _cached(self, key, ttl, fn):
@@ -1956,6 +2073,9 @@ class RemoteServer:
                     return self._send(200, {
                         "ok": True, "version": __version__,
                         "elevated": outer.elevated,
+                        "system": outer.system,
+                        "service_mode": outer.service_mode,
+                        "can_secure_desktop": can_capture_secure_desktop(),
                         "pid": os.getpid(), "port": outer.port,
                         "uptime_s": int(time.monotonic() - outer._started_mono),
                         "capture": outer.broker.health(),
@@ -2015,6 +2135,8 @@ class RemoteServer:
                             "install_mode": health.get("install_mode", False),
                             "installer": health.get("installer", ""),
                             "secure_desktop": health.get("secure_desktop", False),
+                            "system": outer.system,
+                            "service_mode": outer.service_mode,
                             "version": __version__,
                         }, headers={"X-Capture-State": health["state"],
                                     "X-Frame-Seq": health["seq"],
@@ -2045,6 +2167,9 @@ class RemoteServer:
                         "server": "wincare",
                         "version": __version__,
                         "elevated": outer.elevated,
+                        "system": outer.system,
+                        "service_mode": outer.service_mode,
+                        "can_secure_desktop": can_capture_secure_desktop(),
                         "uptime_s": int(time.monotonic()
                                         - outer._started_mono),
                         "capture": outer.broker.health(),

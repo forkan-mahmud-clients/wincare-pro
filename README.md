@@ -51,11 +51,17 @@ downloads and uses all features free.
   The PC page shows IP, Port and the full IP:port address separately with
   copy buttons; the phone accepts the full address pasted whole, with or
   without http:// and trailing slash.
-  Installing an app on the PC no longer freezes the phone picture:
-  while the Windows permission (UAC) prompt is open the phone says
-  "approve on the PC, resumes automatically" (no app can capture or
-  click that secure screen — approve on the PC and the picture
-  returns by itself); while an install/antivirus scan saturates the
+  Installing an app on the PC no longer freezes the phone picture.
+  Service mode (0.3.1, the AnyDesk/TeamViewer model): a LocalSystem
+  Windows service keeps the remote agent running in the console
+  session as SYSTEM, so even the Windows permission (UAC) secure
+  desktop is captured and clickable from the phone — install apps
+  fully from mobile, Yes/Next/Finish included. The service only
+  runs the agent while Mobile Control is ON (desired_on), pairing
+  is unchanged, uninstall removes the service, and if service
+  install is declined it falls back to Administrator task mode
+  (UAC prompt then needs a PC approve). While an install/antivirus
+  scan saturates the
   PC the stream slows to ~2 fps with a "PC busy/installing" notice
   instead of disconnecting; and if an update closes WinCare, it
   relaunches with Mobile Control back on and the phone reconnects
@@ -76,8 +82,9 @@ downloads and uses all features free.
   the phone works. One Windows prompt at install/first enable,
   never per use. If registration is declined, Mobile Control
   falls back to non-elevated with a clear notice (touch then
-  cannot enter Administrator windows). The UAC secure-desktop
-  prompt itself still must be approved on the PC.
+  cannot enter Administrator windows). Superseded for the UAC
+  prompt itself by Service mode (0.3.1) above; the task remains
+  the fallback when the service is unavailable.
   Guaranteed listening + discovery (0.2.2): Turn On and the
   installer verify a real listening socket locally before showing
   ON/IP/pairing code, falling back immediately (task -> watchdog

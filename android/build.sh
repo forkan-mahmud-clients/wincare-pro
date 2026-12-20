@@ -33,8 +33,8 @@ echo "Build tools: $BT"
 echo "Platform jar: $AJAR"
 APP="$HERE/app/src/main"
 OUT="$HERE/build"
-VERSION_NAME="0.3.0"
-VERSION_CODE=22
+VERSION_NAME="0.3.1"
+VERSION_CODE=23
 
 KOTLINC="${KOTLINC:-}"
 # Prefer the standalone compiler (known layout) over a distro kotlinc whose

@@ -186,17 +186,17 @@ class ElevationGuaranteeTests(unittest.TestCase):
     def test_gui_red_warning_and_prominent_button(self):
         gui = (ROOT / "src/pccleaner/gui.py").read_text(
             encoding="utf-8")
-        self.assertIn("🔴 Administrator mode: OFF", gui)
+        self.assertIn("🔴 Service/Administrator mode: OFF", gui)
         self.assertIn("#7f1d1d", gui)
-        self.assertIn("Enable Administrator mode now", gui)
-        self.assertIn("ON ✓ (verified)", gui)
+        self.assertIn("Enable Service mode now", gui)
+        self.assertIn("ON ✓ (verified SYSTEM agent)", gui)
 
     def test_version(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.0")
+        self.assertEqual(__version__, "0.3.1")
         build = (ROOT / "android/build.sh").read_text()
-        self.assertIn('VERSION_NAME="0.3.0"', build)
-        self.assertIn("VERSION_CODE=22", build)
+        self.assertIn('VERSION_NAME="0.3.1"', build)
+        self.assertIn("VERSION_CODE=23", build)
 
 
 if __name__ == "__main__":

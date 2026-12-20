@@ -24,14 +24,14 @@ def read(rel):
 
 
 class VersionTests(unittest.TestCase):
-    def test_version_030_vc22(self):
-        self.assertEqual(__version__, "0.3.0")
+    def test_version_030_vc23(self):
+        self.assertEqual(__version__, "0.3.1")
         build = read("android/build.sh")
-        self.assertIn('VERSION_NAME="0.3.0"', build)
-        self.assertIn("VERSION_CODE=22", build)
-        self.assertIn('#define AppVersion "0.3.0"',
+        self.assertIn('VERSION_NAME="0.3.1"', build)
+        self.assertIn("VERSION_CODE=23", build)
+        self.assertIn('#define AppVersion "0.3.1"',
                       read("installer/WinCarePro.iss"))
-        self.assertIn('APP_VERSION = "0.3.0"',
+        self.assertIn('APP_VERSION = "0.3.1"',
                       read("android/app/src/main/java/com/dgrowth/"
                            "wincarepro/MainActivity.kt"))
 
@@ -163,7 +163,7 @@ class PhoneHandshakeTests(unittest.TestCase):
         self.assertIn("PC-তে approve করুন", kt)
         logic = read("android/app/src/main/java/com/dgrowth/wincarepro/"
                      "StreamLogic.kt")
-        self.assertIn("UAC screen মোবাইলে আসবে না", logic)
+        self.assertIn("Service mode ON হলে UAC মোবাইলেই আসবে", logic)
 
 
 if __name__ == "__main__":
