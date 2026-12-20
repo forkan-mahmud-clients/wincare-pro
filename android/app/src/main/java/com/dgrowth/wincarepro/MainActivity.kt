@@ -430,7 +430,7 @@ class MainActivity : Activity() {
         }
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.7 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.8 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -826,7 +826,7 @@ class MainActivity : Activity() {
                         val reason = try {
                             JSONObject(resp).optString("reason")
                         } catch (e: Exception) { "" }
-                        // 0.2.7 touch retry: busy/timeout during
+                        // 0.2.8 touch retry: busy/timeout during
                         // install retries once automatically.
                         if (retry == 0 && reason != "foreground_elevated" &&
                             path in setOf("/api/click", "/api/key", "/api/type")) {
@@ -997,7 +997,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.7 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.8 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -2279,7 +2279,7 @@ class MainActivity : Activity() {
                 }
                 // Oldest-first plain text for copying/sending.
                 logText = (listOf(
-                    "WinCare Pro 0.2.7 connection log — $host:$port" +
+                    "WinCare Pro 0.2.8 connection log — $host:$port" +
                         if (pcHostname.isNotEmpty()) " ($pcHostname)" else "") +
                     lines.reversed()).joinToString("\n")
                 ui.post {
@@ -2770,7 +2770,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.2.7", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.2.8", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2872,7 +2872,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.2.7 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.2.8 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }

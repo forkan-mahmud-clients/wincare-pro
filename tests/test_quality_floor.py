@@ -80,7 +80,7 @@ class QualityFloorTests(unittest.TestCase):
 
     def test_version_is_023(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.2.7")
+        self.assertEqual(__version__, "0.2.8")
 
 
 if __name__ == "__main__":

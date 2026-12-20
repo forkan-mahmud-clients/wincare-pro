@@ -281,6 +281,39 @@ def _process_elevated(pid: int) -> bool | None:
     return _process_token_info(pid).get("elevated")
 
 
+def _input_structs():
+    """Official INPUT layout (testable on any OS).
+
+    64-bit: MOUSEINPUT=32, KEYBDINPUT=24, HARDWAREINPUT=8,
+    INPUT=40 (type DWORD + padding + union). dwExtraInfo is
+    ULONG_PTR (c_size_t). Wrong cbSize makes SendInput return 0
+    with ERROR_INVALID_PARAMETER (87) — the 0.2.7 screenshot
+    failure had no error code logged, so this is now pinned
+    by tests and the code is always logged (0.2.8)."""
+    import ctypes
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", ctypes.c_int32), ("dy", ctypes.c_int32),
+                    ("mouseData", ctypes.c_uint32),
+                    ("dwFlags", ctypes.c_uint32),
+                    ("time", ctypes.c_uint32),
+                    ("dwExtraInfo", ctypes.c_size_t)]
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort),
+                    ("dwFlags", ctypes.c_uint32), ("time", ctypes.c_uint32),
+                    ("dwExtraInfo", ctypes.c_size_t)]
+    class HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [("uMsg", ctypes.c_uint32),
+                    ("wParamL", ctypes.c_ushort),
+                    ("wParamH", ctypes.c_ushort)]
+    class _U(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT),
+                    ("hi", HARDWAREINPUT)]
+    class INPUT(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [("type", ctypes.c_uint32), ("u", _U)]
+    return MOUSEINPUT, KEYBDINPUT, HARDWAREINPUT, INPUT
+
+
 class InputInjector:
     """Mouse/keyboard injection via SendInput on Windows; no-op elsewhere.
 
@@ -309,30 +342,54 @@ class InputInjector:
             from ctypes import wintypes
 
             self._ctypes = ctypes
-            self._user32 = ctypes.windll.user32
+            # use_last_error: GetLastError captured per-call, else
+            # SendInput=0 is undiagnosable (0.2.8).
+            self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+            self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             try:
                 ctypes.windll.shcore.SetProcessDpiAwareness(2)
             except Exception:
                 pass
-
-            class MOUSEINPUT(ctypes.Structure):
-                _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
-                            ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
-                            ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
-
-            class KEYBDINPUT(ctypes.Structure):
-                _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
-                            ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
-                            ("dwExtraInfo", ctypes.c_size_t)]
-
-            class _U(ctypes.Union):
-                _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
-
-            class INPUT(ctypes.Structure):
-                _fields_ = [("type", wintypes.DWORD), ("u", _U)]
-
-            self._MOUSEINPUT, self._KEYBDINPUT, self._INPUT = MOUSEINPUT, KEYBDINPUT, INPUT
+            (self._MOUSEINPUT, self._KEYBDINPUT,
+             self._HARDWAREINPUT, self._INPUT) = _input_structs()
             self._POINT = wintypes.POINT
+            self.last_win_error = 0
+            self._desktop_sig = ""
+            u = self._user32
+            u.SendInput.argtypes = [wintypes.UINT,
+                                    ctypes.POINTER(self._INPUT),
+                                    ctypes.c_int]
+            u.SendInput.restype = wintypes.UINT
+            u.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+            u.SetCursorPos.restype = wintypes.BOOL
+            u.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+            u.GetCursorPos.restype = wintypes.BOOL
+            u.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD,
+                                      wintypes.DWORD, wintypes.DWORD,
+                                      ctypes.c_size_t]
+            u.mouse_event.restype = None
+            u.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte,
+                                      wintypes.DWORD, ctypes.c_size_t]
+            u.keybd_event.restype = None
+            u.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                           wintypes.DWORD]
+            u.OpenInputDesktop.restype = wintypes.HANDLE
+            u.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+            u.SetThreadDesktop.restype = wintypes.BOOL
+            u.GetThreadDesktop.argtypes = [wintypes.DWORD]
+            u.GetThreadDesktop.restype = wintypes.HANDLE
+            u.CloseDesktop.argtypes = [wintypes.HANDLE]
+            u.CloseDesktop.restype = wintypes.BOOL
+            self._kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+            self._kernel32.ProcessIdToSessionId.argtypes = [
+                wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+            self._kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
+            try:
+                wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+                wts.WTSGetActiveConsoleSessionId.restype = wintypes.DWORD
+                self._wts = wts
+            except Exception:
+                self._wts = None
 
     # -- diagnostics ---------------------------------------------------
     def self_token_info(self) -> dict:
@@ -531,29 +588,108 @@ class InputInjector:
         return result
 
     # -- injection (all result-checked) --------------------------------
-    def _send(self, inp) -> None:
+    def _attach_input_desktop(self) -> dict:
+        """Attach this thread to the input desktop (0.2.8).
+
+        Background/scheduled-task threads can sit on a non-input
+        desktop (after UAC/install); SendInput then returns 0
+        even though capture works. Re-attach before injecting
+        and log session/desktop evidence on change."""
+        diag = {"session": None, "console_session": None,
+                "attached": None, "error": 0}
+        if not IS_WINDOWS:
+            return diag
+        ctypes = self._ctypes
+        from ctypes import wintypes
+        try:
+            sess = wintypes.DWORD(0)
+            if self._kernel32.ProcessIdToSessionId(os.getpid(),
+                                                   ctypes.byref(sess)):
+                diag["session"] = int(sess.value)
+            if self._wts is not None:
+                diag["console_session"] = int(
+                    self._wts.WTSGetActiveConsoleSessionId())
+            # DESKTOP_ALL_ACCESS-ish: GENERIC_ALL
+            hdesk = self._user32.OpenInputDesktop(0, False, 0x10000000)
+            if not hdesk:
+                diag["error"] = ctypes.get_last_error()
+                diag["attached"] = False
+            else:
+                try:
+                    cur = self._user32.GetThreadDesktop(
+                        self._kernel32.GetCurrentThreadId())
+                    if cur != hdesk:
+                        ok = self._user32.SetThreadDesktop(hdesk)
+                        diag["attached"] = bool(ok)
+                        if not ok:
+                            diag["error"] = ctypes.get_last_error()
+                    else:
+                        diag["attached"] = True
+                finally:
+                    self._user32.CloseDesktop(hdesk)
+        except Exception as exc:
+            diag["attached"] = False
+            diag["error"] = str(exc)[:80]
+        sig = str(diag)
+        if sig != self._desktop_sig:
+            self._desktop_sig = sig
+            log_event("input_desktop",
+                      f"session={diag['session']} "
+                      f"console={diag['console_session']} "
+                      f"attached={diag['attached']} "
+                      f"error={diag['error']}")
+        return diag
+
+    def _send(self, inp) -> bool:
+        self._attach_input_desktop()
+        self._ctypes.set_last_error(0)
         sent = self._user32.SendInput(1, self._ctypes.byref(inp),
                                       self._ctypes.sizeof(self._INPUT))
-        if not sent:
-            info = self.foreground_info()
-            raise InputBlocked(
-                "foreground_elevated" if info.get("blocked")
-                else "send_input_failed",
-                "Windows dropped the input (SendInput returned 0); "
-                f"fg={info.get('process') or '?'} "
-                f"({info.get('integrity_level')}) "
-                f"self=({info.get('self_integrity_level')})",
-                foreground=info)
+        self.last_win_error = self._ctypes.get_last_error()
+        return bool(sent)
+
+    def _fail(self, what: str):
+        info = self.foreground_info()
+        err = getattr(self, "last_win_error", 0)
+        log_event("input_error",
+                  f"{what} failed win_error={err} "
+                  f"fg={info.get('process') or '?'}"
+                  f"({info.get('integrity_level')}) "
+                  f"self=({info.get('self_integrity_level')})")
+        raise InputBlocked(
+            "foreground_elevated" if info.get("blocked")
+            else "send_input_failed",
+            f"Windows dropped the input ({what}, "
+            f"GetLastError={err}); "
+            f"fg={info.get('process') or '?'} "
+            f"({info.get('integrity_level')}) "
+            f"self=({info.get('self_integrity_level')})",
+            foreground=info)
 
     def _key(self, vk=0, scan=0, flags=0) -> None:
         inp = self._INPUT(type=1)
-        inp.u.ki = self._KEYBDINPUT(vk, scan, flags, 0, 0)
-        self._send(inp)
+        inp.ki = self._KEYBDINPUT(vk, scan, flags, 0, 0)
+        if self._send(inp):
+            return
+        # Fallback: legacy keybd_event (different injection path).
+        if vk:
+            self._user32.keybd_event(vk & 0xFF, 0,
+                                     flags & 0x3, 0)
+            log_event("input_fallback",
+                      f"keybd_event vk={vk} after SendInput "
+                      f"win_error={self.last_win_error}")
+            return
+        self._fail("SendInput keyboard")
 
     def _mouse(self, flags, data=0) -> None:
         inp = self._INPUT(type=0)
-        inp.u.mi = self._MOUSEINPUT(0, 0, data & 0xFFFFFFFF, flags, 0, 0)
-        self._send(inp)
+        inp.mi = self._MOUSEINPUT(0, 0, data & 0xFFFFFFFF, flags, 0, 0)
+        if self._send(inp):
+            return
+        self._user32.mouse_event(flags, 0, 0, data & 0xFFFFFFFF, 0)
+        log_event("input_fallback",
+                  f"mouse_event flags={flags:#x} after SendInput "
+                  f"win_error={self.last_win_error}")
 
     def screen_size(self):
         return self._user32.GetSystemMetrics(0), self._user32.GetSystemMetrics(1)
@@ -564,10 +700,15 @@ class InputInjector:
         w, h = self.screen_size()
         x = int(max(0.0, min(1.0, fx)) * (w - 1))
         y = int(max(0.0, min(1.0, fy)) * (h - 1))
+        self._attach_input_desktop()
+        self._ctypes.set_last_error(0)
         if not self._user32.SetCursorPos(x, y):
-            raise InputBlocked("set_cursor_failed",
-                               f"SetCursorPos({x},{y}) refused",
-                               foreground=self.foreground_info())
+            self.last_win_error = self._ctypes.get_last_error()
+            raise InputBlocked(
+                "set_cursor_failed",
+                f"SetCursorPos({x},{y}) refused "
+                f"GetLastError={self.last_win_error}",
+                foreground=self.foreground_info())
 
     def move_by(self, fdx, fdy):
         if not self.available:
@@ -577,10 +718,15 @@ class InputInjector:
         self._user32.GetCursorPos(self._ctypes.byref(pt))
         x = int(max(0, min(w - 1, pt.x + fdx * w)))
         y = int(max(0, min(h - 1, pt.y + fdy * h)))
+        self._attach_input_desktop()
+        self._ctypes.set_last_error(0)
         if not self._user32.SetCursorPos(x, y):
-            raise InputBlocked("set_cursor_failed",
-                               f"SetCursorPos({x},{y}) refused",
-                               foreground=self.foreground_info())
+            self.last_win_error = self._ctypes.get_last_error()
+            raise InputBlocked(
+                "set_cursor_failed",
+                f"SetCursorPos({x},{y}) refused "
+                f"GetLastError={self.last_win_error}",
+                foreground=self.foreground_info())
 
     def click(self, fx=None, fy=None, button="left", double=False):
         if not self.available:
@@ -713,7 +859,7 @@ class InputWorker:
             with self._lock:
                 self._counter += 1
                 seq = self._counter
-            # 0.2.7 priority: click/key/type (0) jump ahead of queued
+            # 0.2.8 priority: click/key/type (0) jump ahead of queued
             # move/scroll floods (2) that used to delay Finish taps.
             self._queue.put_nowait((priority, seq, (fn, done, box)))
         except queue.Full:
@@ -1018,7 +1164,7 @@ STREAM_TARGET_PERIOD = 0.10        # capture at most ~10 fps
 STREAM_BUSY_PERIOD = 0.35          # ~3 fps while PC busy installing
 STREAM_BUSY_MAX_WIDTH = 960        # cheap encode while saturated
 STREAM_BUSY_QUALITY = 55
-STREAM_INSTALL_WIDTH = 800         # 0.2.7 Install Mode
+STREAM_INSTALL_WIDTH = 800         # 0.2.8 Install Mode
 STREAM_INSTALL_QUALITY = 50
 STREAM_INSTALL_PERIOD = 0.20       # 5 fps during install
 STREAM_DEMAND_TTL = 6.0            # stop capturing when nobody watches
@@ -1040,7 +1186,7 @@ INSTALLER_NAMES = {
 INSTALLER_HINTS = ("setup", "install", "unins", "updater", "update")
 
 def installer_from_processes(rows):
-    """(active, display_name) from [(name, exe_path), ...] (0.2.7).
+    """(active, display_name) from [(name, exe_path), ...] (0.2.8).
     Pure/testable. Generic setup/install names count only from
     Downloads/Temp/Desktop (where user-run installers live), so a
     random background 'updater' never triggers Install Mode."""
@@ -1150,7 +1296,7 @@ class FrameBroker:
             self._detector_thread.start()
 
     def _detect_loop(self) -> None:
-        # Separate thread, psutil OUTSIDE broker lock (0.2.7 root
+        # Separate thread, psutil OUTSIDE broker lock (0.2.8 root
         # cause: load check ran in capture thread holding _cond,
         # blocking health/request/input-adjacent paths under load).
         while not self._stop.is_set():
