@@ -242,6 +242,18 @@ class MainActivity : Activity() {
         return b
     }
 
+    /** Large, unmistakable tap target (0.2.9 log buttons). */
+    private fun bigButton(label: String, color: Int = BLUE,
+                          onClick: () -> Unit): Button {
+        val b = button(label, color, onClick)
+        b.textSize = 17f
+        b.minHeight = dp(58)
+        b.setPadding(dp(14), dp(14), dp(14), dp(14))
+        b.isClickable = true
+        b.isFocusable = true
+        return b
+    }
+
     private fun card(): LinearLayout {
         val c = LinearLayout(this)
         c.orientation = LinearLayout.VERTICAL
@@ -430,7 +442,7 @@ class MainActivity : Activity() {
         }
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.8 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.9 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -877,7 +889,7 @@ class MainActivity : Activity() {
         statusView = status
         statusCard.addView(status)
         root.addView(statusCard, lp(top = 14))
-        root.addView(button("🧾 Connection log — কেন disconnect হলো?", CARD2) {
+        root.addView(bigButton("🧾 Connection log — কেন disconnect হলো?", GREEN) {
             showConnectionLog()
         }, lp(top = 10))
         root.addView(button("👆 Test touch — touch কাজ করে কিনা দেখুন", GREEN) {
@@ -997,7 +1009,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.8 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.9 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -2252,47 +2264,140 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Connection log (0.2.9 rewrite).
+     *
+     * Root cause of "nothing shows, cannot click/copy": this used to
+     * call openWindow(), which adds the panel to the desktop's
+     * windowLayer — but showControl() had already replaced the whole
+     * content view, so that layer was detached from the screen. The
+     * log was built on an invisible view; the fetch even ran, but
+     * the user saw and could tap nothing.
+     *
+     * Now it is a real full screen (setContentView, like About from
+     * control): big Copy / Share / Refresh buttons that always
+     * respond, selectable log text, auto-load on open, and every
+     * failure (HTTP code, empty log, unreachable PC) is shown in
+     * plain words AND put into the copyable text, so Copy/Share
+     * work even when the fetch fails.
+     */
     private fun showConnectionLog() {
+        inControl = false
+        desktopActive = false
+        aboutOpen = false
+        polling = false; screenGeneration++
+        try { activeScreenConn?.disconnect() } catch (e: Exception) { }
+
         val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
-        root.addView(header("🧾 Connection log", "PC থেকে শেষ ঘটনাগুলো"))
-        val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
-        box.addView(text("Loading…", 14f, false, MUTED))
-        // Copy log (0.2.0): paste/send the whole install-period log
-        // instead of screenshotting the list.
-        var logText = ""
-        root.addView(button("📋 Copy log — পাঠানোর জন্য copy করুন", GREEN) {
-            if (logText.isNotEmpty()) copyToClipboard("WinCare log", logText)
-            else toast("Log এখনো আসেনি / PC পাওয়া যাচ্ছে না", true)
+        root.addView(header("🧾 Connection log", "PC থেকে শেষ ঘটনাগুলো — $host:$port"))
+        root.addView(bigButton("← Back — Mobile Control-এ ফিরুন", CARD2) {
+            showControl()
         }, lp(top = 12))
-        root.addView(box, lp(top = 12))
-        openWindow("Connection log", "🧾", root)
-        ioExec.execute {
+
+        val status = text("⏳ Log লোড হচ্ছে…", 16f, true)
+        root.addView(status, lp(top = 14))
+
+        // Copyable text is never empty: before/without a fetch it
+        // already holds a header (+ the error), so the buttons
+        // below always have something real to copy/share.
+        var logText = "WinCare Pro 0.2.9 connection log — $host:$port" +
+            if (pcHostname.isNotEmpty()) " ($pcHostname)" else ""
+        var loading = false
+
+        val logView = text("⏳ Log লোড হচ্ছে… একটু অপেক্ষা করুন।", 13f, false, MUTED)
+        logView.setTextIsSelectable(true)
+        logView.isFocusable = true
+        logView.isLongClickable = true
+        logView.background = rounded(CARD, 14)
+        logView.setPadding(dp(14), dp(14), dp(14), dp(14))
+        logView.typeface = Typeface.MONOSPACE
+
+        lateinit var loadLog: () -> Unit
+        val copyBtn = bigButton("📋 Copy log", GREEN) {
+            copyToClipboard("WinCare log", logText)
+            status.text = "✅ Copy হয়েছে — এখন যেখানে পাঠাবেন সেখানে paste করুন।"
+        }
+        val shareBtn = bigButton("↗ Share log", BLUE) {
             try {
-                val (code, resp) = api("GET", "/api/connlog")
-                val lines = mutableListOf<String>()
-                if (code == 200) {
-                    val arr = JSONObject(resp).optJSONArray("events")
-                    if (arr != null) for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        lines.add("${o.optString("time")}  ${o.optString("event")}  ${o.optString("detail")}")
-                    }
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "WinCare Pro connection log")
+                    putExtra(Intent.EXTRA_TEXT, logText)
                 }
-                // Oldest-first plain text for copying/sending.
-                logText = (listOf(
-                    "WinCare Pro 0.2.8 connection log — $host:$port" +
-                        if (pcHostname.isNotEmpty()) " ($pcHostname)" else "") +
-                    lines.reversed()).joinToString("\n")
-                ui.post {
-                    box.removeAllViews()
-                    if (lines.isEmpty()) box.addView(text(
-                        "Log খালি / PC-র WinCare আপডেট লাগতে পারে (0.2.0+).", 14f, false, MUTED))
-                    lines.forEach { box.addView(text(it, 12f, false, MUTED), lp(bottom = 6)) }
-                }
+                startActivity(Intent.createChooser(send, "Share connection log"))
             } catch (e: Exception) {
-                ui.post { box.removeAllViews(); box.addView(text(
-                    "PC পাওয়া যাচ্ছে না: ${e.message ?: "network error"}", 14f, false, MUTED)) }
+                status.text = "⚠ Share খোলা গেল না: ${e.message ?: "error"} — Copy log ব্যবহার করুন।"
             }
         }
+        val refreshBtn = bigButton("↻ Refresh — আবার লোড করুন", CARD2) { loadLog() }
+        root.addView(row(copyBtn, shareBtn), lp(top = 12))
+        root.addView(refreshBtn, lp(top = 10))
+        root.addView(text("নিচের log-এর লেখা long-press করেও select/copy করা যাবে।",
+            13f, false, MUTED), lp(top = 12, bottom = 8))
+        root.addView(logView)
+
+        loadLog = {
+            if (!loading) {
+                loading = true
+                status.text = "⏳ Log লোড হচ্ছে…"
+                ioExec.execute {
+                    val headerLine = "WinCare Pro 0.2.9 connection log — $host:$port" +
+                        if (pcHostname.isNotEmpty()) " ($pcHostname)" else ""
+                    var statusMsg: String
+                    var bodyText: String
+                    try {
+                        val (code, resp) = api("GET", "/api/connlog")
+                        if (code == 200) {
+                            val arr = JSONObject(resp).optJSONArray("events")
+                            val lines = mutableListOf<String>()
+                            if (arr != null) for (i in 0 until arr.length()) {
+                                val o = arr.optJSONObject(i) ?: continue
+                                lines.add("${o.optString("time")}  " +
+                                    "${o.optString("event")}  ${o.optString("detail")}".trim())
+                            }
+                            if (lines.isEmpty()) {
+                                statusMsg = "⚠ PC সাড়া দিয়েছে, কিন্তু log খালি। " +
+                                    "PC-তে WinCare 0.2.9 চালু করে আবার Refresh চাপুন।"
+                                bodyText = headerLine + "\n(Log খালি — PC থেকে কোনো ঘটনা আসেনি।)"
+                            } else {
+                                // API is newest-first; read oldest-first.
+                                statusMsg = "✅ ${lines.size}টি ঘটনা লোড হয়েছে — " +
+                                    "Copy log বা Share log চাপুন।"
+                                bodyText = (listOf(headerLine) +
+                                    lines.reversed()).joinToString("\n")
+                            }
+                        } else {
+                            val err = try {
+                                JSONObject(resp).optString("error")
+                            } catch (e: Exception) { "" }
+                            statusMsg = "⚠ PC log দিল না (HTTP $code" +
+                                (if (err.isNotEmpty()) ": $err" else "") +
+                                ")। PC-তে WinCare আপডেট/চালু আছে কিনা দেখে Refresh চাপুন।"
+                            bodyText = headerLine +
+                                "\nLog fetch failed: HTTP $code" +
+                                (if (err.isNotEmpty()) " $err" else "") +
+                                "\n" + resp.take(500)
+                        }
+                    } catch (e: Exception) {
+                        statusMsg = "⚠ PC পাওয়া যাচ্ছে না ($host:$port): " +
+                            "${e.message ?: "network error"}। একই Wi-Fi আর " +
+                            "PC-তে Mobile Control চালু আছে কিনা দেখে Refresh চাপুন।"
+                        bodyText = headerLine +
+                            "\nLog fetch failed: PC unreachable at $host:$port — " +
+                            (e.message ?: "network error")
+                    }
+                    ui.post {
+                        loading = false
+                        logText = bodyText
+                        status.text = statusMsg
+                        logView.text = bodyText
+                    }
+                }
+            }
+        }
+
+        setContentView(scrollRoot(root))
+        loadLog()  // auto-load on open
     }
 
     // ---------- status / apps / launchers ----------
@@ -2571,7 +2676,15 @@ class MainActivity : Activity() {
 
     /** Windows-style window panel: title bar with minimize/close, scrollable body. */
     private fun openWindow(title: String, icon: String, body: LinearLayout) {
-        val layer = windowLayer ?: return
+        val layer = windowLayer
+        if (layer == null || !layer.isAttachedToWindow) {
+            // 0.2.9: control/fullscreen replace the content view, so
+            // the desktop window layer can be detached. Building on
+            // it showed nothing and took no taps (the connection-log
+            // bug) — fall back to a real full screen instead.
+            setContentView(scrollRoot(body))
+            return
+        }
         startLayer?.visibility = View.GONE
         layer.removeAllViews()
         val panel = LinearLayout(this); panel.orientation = LinearLayout.VERTICAL
@@ -2770,7 +2883,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.2.8", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.2.9", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2872,7 +2985,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.2.8 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.2.9 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }

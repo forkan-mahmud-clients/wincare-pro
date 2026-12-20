@@ -54,10 +54,10 @@ class InstallModeTests(unittest.TestCase):
    self.assertGreaterEqual(len(seqs),3)
   finally: b.stop(); self.rs.detect_installer=old
  def test_version_and_phone_pause(self):
-  from pccleaner import __version__; self.assertEqual(__version__,"0.2.8")
+  from pccleaner import __version__; self.assertEqual(__version__,"0.2.9")
   kt=(ROOT/"android/app/src/main/java/com/dgrowth/wincarepro/MainActivity.kt").read_text(encoding="utf-8")
   self.assertIn("X-Install-Mode",kt); self.assertIn("Install চলছে",kt)
   self.assertIn("!installMode && started",kt)
   build=(ROOT/"android/build.sh").read_text(encoding="utf-8")
-  self.assertIn('VERSION_NAME="0.2.8"',build); self.assertIn("VERSION_CODE=20",build)
+  self.assertIn('VERSION_NAME="0.2.9"',build); self.assertIn("VERSION_CODE=21",build)
 if __name__=="__main__": unittest.main()

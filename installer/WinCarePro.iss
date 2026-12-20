@@ -4,7 +4,7 @@
 ; by install, upgrade or uninstall.
 
 #define AppName "WinCare Pro"
-#define AppVersion "0.2.8"
+#define AppVersion "0.2.9"
 #define AppPublisher "Forkan Mahmud"
 #define AppExe "WinCare Pro.exe"
 

@@ -1938,13 +1938,24 @@ class MainWindow(QMainWindow):
         log_card.layout().addWidget(label("🧾 Connection log (why did it disconnect?)", "h2"))
         self.conn_log_list = QListWidget()
         self.conn_log_list.setMaximumHeight(170)
+        self.conn_log_list.setSelectionMode(
+            QListWidget.SelectionMode.ExtendedSelection)
         log_card.layout().addWidget(self.conn_log_list)
+        # 0.2.9: status lives IN the log card (the old feedback went
+        # to pair_label far up the page, so Copy looked dead), and
+        # Copy is a big green button, not a faint ghost button.
+        self.conn_log_status = label(
+            "Log auto-loads here. Copy log puts the whole log on "
+            "the clipboard — paste it anywhere to send.", "muted")
+        log_card.layout().addWidget(self.conn_log_status)
         refresh_log_btn = QPushButton("↻ Refresh log")
         refresh_log_btn.setProperty("class", "ghost")
+        refresh_log_btn.setMinimumHeight(44)
         refresh_log_btn.clicked.connect(self.refresh_conn_log)
         log_card.layout().addWidget(refresh_log_btn)
         copy_log_btn = QPushButton("📋 Copy log (send this if it disconnects)")
-        copy_log_btn.setProperty("class", "ghost")
+        copy_log_btn.setProperty("class", "green")
+        copy_log_btn.setMinimumHeight(48)
         copy_log_btn.clicked.connect(self.copy_conn_log)
         log_card.layout().addWidget(copy_log_btn)
         lay.addWidget(log_card)
@@ -2150,9 +2161,25 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "conn_log_list"):
             return
         self.conn_log_list.clear()
-        for row in self.server.connection_log(30):
+        try:
+            rows = self.server.connection_log(30)
+        except Exception as exc:  # never a silently empty list
+            self.conn_log_list.addItem(f"⚠ Could not read log: {exc}")
+            if hasattr(self, "conn_log_status"):
+                self.conn_log_status.setText(
+                    f"⚠ Could not read the connection log: {exc}")
+            return
+        if not rows:
+            self.conn_log_list.addItem(
+                "Log is empty so far — events appear here when the "
+                "phone connects/disconnects.")
+        for row in rows:
             self.conn_log_list.addItem(
                 f"{row.get('time','')}  {row.get('event','')}  {row.get('detail','')}")
+        if hasattr(self, "conn_log_status"):
+            self.conn_log_status.setText(
+                f"{len(rows)} event(s) shown. Copy log copies the "
+                "whole log — paste it anywhere to send.")
 
     def copy_conn_log(self):
         # One tap -> whole install-period log on the clipboard, so
@@ -2163,8 +2190,17 @@ class MainWindow(QMainWindow):
             from .connlog import format_events_text, recent_events
             text = format_events_text(recent_events(100),
                                       "WinCare Pro connection log")
-        QApplication.clipboard().setText(text)
-        self.pair_label.setText("Connection log copied — paste it anywhere to send.")
+        if not text.strip():
+            text = "WinCare Pro connection log\n(Log is empty.)"
+        try:
+            QApplication.clipboard().setText(text)
+            msg = ("✅ Connection log copied — paste it anywhere "
+                   "to send.")
+        except Exception as exc:
+            msg = f"⚠ Copy failed: {exc}"
+        if hasattr(self, "conn_log_status"):
+            self.conn_log_status.setText(msg)
+        self.pair_label.setText(msg)
 
     def refresh_mobile(self):
         self.refresh_conn_log()
