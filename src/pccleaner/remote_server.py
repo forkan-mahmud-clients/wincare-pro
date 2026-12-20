@@ -647,7 +647,8 @@ class InputWorker:
 
     def __init__(self, injector) -> None:
         self.injector = injector
-        self._queue: queue.Queue = queue.Queue(maxsize=64)
+        self._queue: queue.PriorityQueue = queue.PriorityQueue(maxsize=128)
+        self._counter = 0
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self.restarts = 0
@@ -671,7 +672,10 @@ class InputWorker:
 
     def _run(self) -> None:
         while True:
-            item = self._queue.get()
+            got = self._queue.get()
+            if got is None:
+                return
+            _prio, _seq, item = got
             if item is None:
                 return
             fn, done, box = item
@@ -699,14 +703,19 @@ class InputWorker:
                 self.commands += 1
                 done.set()
 
-    def submit(self, fn, timeout: float = 3.0):
+    def submit(self, fn, timeout: float = 3.0, priority: int = 1):
         """Run fn on the input thread; raise its error to the caller.
         A dead thread is restarted first (auto-recover)."""
         self._ensure_thread()
         done = threading.Event()
         box: dict = {}
         try:
-            self._queue.put_nowait((fn, done, box))
+            with self._lock:
+                self._counter += 1
+                seq = self._counter
+            # 0.2.7 priority: click/key/type (0) jump ahead of queued
+            # move/scroll floods (2) that used to delay Finish taps.
+            self._queue.put_nowait((priority, seq, (fn, done, box)))
         except queue.Full:
             raise InputBlocked("input_queue_full",
                                "too many input commands queued")
@@ -718,7 +727,7 @@ class InputWorker:
                       f"no result in {timeout:.0f}s; recycling input thread")
             with self._lock:
                 self._thread = None
-                self._queue = queue.Queue(maxsize=64)
+                self._queue = queue.PriorityQueue(maxsize=128)
             raise InputBlocked("input_timeout",
                                "PC input did not answer; try again")
         if "error" in box:
@@ -896,7 +905,7 @@ def _grab_image(Image, ImageGrab):
 
 
 def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
-                   force_encode: bool = True):
+                   force_encode: bool = True, cheap: bool = False):
     """Grab + resize + (maybe) JPEG-encode one frame.
 
     Returns (jpeg_or_None, width, height, thumb_bytes). Raises
@@ -943,13 +952,14 @@ def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
         # 0.2.3: downscaling softens text (user: "আগে clear আসতো এখন
         # ঝাপসা"). A light unsharp mask after resize restores edge
         # contrast on text/UI at negligible CPU cost.
-        try:
-            from PIL import ImageFilter
-            img = img.filter(ImageFilter.UnsharpMask(
-                radius=1.2, percent=68, threshold=2))
-        except Exception:
-            pass
-    thumb = img.resize((160, 90), Image.BILINEAR).convert("L").tobytes()
+        if not cheap:  # Install Mode: no unsharp (GIL/CPU) at all
+            try:
+                from PIL import ImageFilter
+                img = img.filter(ImageFilter.UnsharpMask(
+                    radius=1.2, percent=68, threshold=2))
+            except Exception:
+                pass
+    thumb = img.resize((80, 45) if cheap else (160, 90), Image.BILINEAR).convert("L").tobytes()
     if (IS_WINDOWS and desktop is None and prev_thumb is not None
             and max(thumb) <= 8 and max(prev_thumb) > 8):
         # Sudden all-black frame and the input desktop cannot be
@@ -960,14 +970,14 @@ def _capture_frame(width: int, quality: int, prev_thumb: bytes | None = None,
         # through normally.)
         raise CaptureUnavailable(CAPTURE_SECURE)
     if prev_thumb is not None and not force_encode and len(prev_thumb) == len(thumb):
-        differing = sum(1 for a, b in zip(thumb, prev_thumb) if abs(a - b) > 12)
+        differing = sum(1 for a, b in zip(thumb[::4], prev_thumb[::4]) if abs(a - b) > 12) * 4
         if differing <= len(thumb) * 0.0005:   # <=0.05% of pixels moved
             return None, img.width, img.height, thumb
     buf = io.BytesIO()
     # subsampling=1 (4:2:2) instead of default 4:2:0: coloured text
     # edges stay crisp instead of bleeding — big perceived-sharpness
     # win for a desktop screen at a modest size cost.
-    img.save(buf, "JPEG", quality=quality, subsampling=1)
+    img.save(buf, "JPEG", quality=quality, subsampling=2 if cheap else 1)
     return buf.getvalue(), img.width, img.height, thumb
 
 
@@ -1008,6 +1018,9 @@ STREAM_TARGET_PERIOD = 0.10        # capture at most ~10 fps
 STREAM_BUSY_PERIOD = 0.35          # ~3 fps while PC busy installing
 STREAM_BUSY_MAX_WIDTH = 960        # cheap encode while saturated
 STREAM_BUSY_QUALITY = 55
+STREAM_INSTALL_WIDTH = 800         # 0.2.7 Install Mode
+STREAM_INSTALL_QUALITY = 50
+STREAM_INSTALL_PERIOD = 0.20       # 5 fps during install
 STREAM_DEMAND_TTL = 6.0            # stop capturing when nobody watches
 STREAM_FORCE_ENCODE_AFTER = 1.0    # re-encode at least 1x/s (cursor)
 STREAM_SECURE_RETRY = 0.25         # poll for UAC approval ending
@@ -1017,6 +1030,43 @@ STREAM_ERROR_RETRY = 0.75          # capture-failure retry pace
 # would make a stuck picture look like a live unchanged screen.
 STREAM_STALE_AFTER = 2.5
 
+
+INSTALLER_NAMES = {
+    "msiexec.exe", "consent.exe", "trustedinstaller.exe", "tiworker.exe",
+    "wuauclt.exe", "usoclient.exe", "setuphost.exe", "vcredist_x64.exe",
+    "vcredist_x86.exe", "vc_redist.x64.exe", "vc_redist.x86.exe",
+    "dotnet-runtime.exe", "windows10upgraderapp.exe", "setupprep.exe",
+}
+INSTALLER_HINTS = ("setup", "install", "unins", "updater", "update")
+
+def installer_from_processes(rows):
+    """(active, display_name) from [(name, exe_path), ...] (0.2.7).
+    Pure/testable. Generic setup/install names count only from
+    Downloads/Temp/Desktop (where user-run installers live), so a
+    random background 'updater' never triggers Install Mode."""
+    for name, exe in rows:
+        n = (name or "").lower(); e = (exe or "").lower().replace("/", "\\")
+        if n in INSTALLER_NAMES:
+            return True, name
+        if any(h in n for h in INSTALLER_HINTS) and any(
+                d in e for d in ("\\downloads\\", "\\temp\\", "\\desktop\\")):
+            return True, name
+    return False, ""
+
+def detect_installer():
+    if psutil is None:
+        return False, ""
+    rows = []
+    try:
+        for proc in psutil.process_iter(["name", "exe"]):
+            try:
+                rows.append((proc.info.get("name") or "",
+                             proc.info.get("exe") or ""))
+            except Exception:
+                continue
+    except Exception:
+        return False, ""
+    return installer_from_processes(rows)
 
 class FrameBroker:
     """Dedicated capture thread serving latest-frame-only.
@@ -1074,6 +1124,10 @@ class FrameBroker:
         self._target_period = STREAM_TARGET_PERIOD
         self._load_checked_mono = 0.0
         self._pc_busy = False
+        self._install_mode = False
+        self._installer_name = ""
+        self._install_since_mono = 0.0
+        self._detector_thread = None
         # 0.2.0 self-healing: how long capture has been failing,
         # how many times we re-initialised it, when the phone last
         # asked for a frame (watchdog must not restart an idle PC).
@@ -1089,6 +1143,43 @@ class FrameBroker:
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="wincare-capture")
         self._thread.start()
+        if self._detector_thread is None or not self._detector_thread.is_alive():
+            self._detector_thread = threading.Thread(
+                target=self._detect_loop, daemon=True,
+                name="wincare-install-detect")
+            self._detector_thread.start()
+
+    def _detect_loop(self) -> None:
+        # Separate thread, psutil OUTSIDE broker lock (0.2.7 root
+        # cause: load check ran in capture thread holding _cond,
+        # blocking health/request/input-adjacent paths under load).
+        while not self._stop.is_set():
+            active, name = detect_installer() if IS_WINDOWS else (self._install_mode, self._installer_name)
+            busy = False
+            if psutil is not None:
+                try:
+                    busy = (psutil.cpu_percent(interval=None) >= 85
+                            or psutil.virtual_memory().percent >= 90)
+                except Exception:
+                    busy = False
+            with self._cond:
+                if active and not self._install_mode:
+                    self._install_since_mono = time.monotonic()
+                    log_event("install_mode_on", name or "installer")
+                if self._install_mode and not active:
+                    log_event("install_mode_off",
+                              f"after {time.monotonic()-self._install_since_mono:.0f}s")
+                self._install_mode = active
+                self._installer_name = name if active else ""
+                self._pc_busy = busy or active
+                self._cond.notify_all()
+            self._stop.wait(2.0 if active else 3.0)
+
+    def install_info(self) -> dict:
+        with self._cond:
+            return {"install_mode": self._install_mode,
+                    "installer": self._installer_name,
+                    "install_for_ms": int((time.monotonic()-self._install_since_mono)*1000) if self._install_mode and self._install_since_mono else 0}
 
     def stop(self) -> None:
         self._stop.set()
@@ -1152,6 +1243,8 @@ class FrameBroker:
                 # the phone shows "PC busy / permission screen"
                 # instead of a frozen picture labelled live.
                 "stale": self._is_stale_locked(now_mono),
+                "install_mode": self._install_mode,
+                "installer": self._installer_name,
             }
 
     def _is_stale_locked(self, now: float) -> bool:
@@ -1257,6 +1350,8 @@ class FrameBroker:
                 "capture_thread_alive": bool(
                     self._thread and self._thread.is_alive()),
                 "stale": self._is_stale_locked(now),
+                "install_mode": self._install_mode,
+                "installer": self._installer_name,
             }
 
     def _set_state_locked(self, state: str) -> None:
@@ -1269,6 +1364,8 @@ class FrameBroker:
 
     # -- capture thread ------------------------------------------------
     def _effective_profile(self):
+        if self._install_mode:
+            return STREAM_INSTALL_WIDTH, STREAM_INSTALL_QUALITY
         width, quality = stream_ladder(self._quality_mode)[self._profile_idx]
         width = min(width, self._max_width)
         if self._pc_busy or self._capture_ms_ema > 250:
@@ -1315,10 +1412,11 @@ class FrameBroker:
                 idle = time.monotonic() - self._last_demand_mono > STREAM_DEMAND_TTL
                 width, quality = self._effective_profile()
                 prev_thumb = self._thumb
+                install = self._install_mode
                 force = (
                     self._jpeg is None
                     or time.monotonic() - self._last_encode_mono
-                    >= STREAM_FORCE_ENCODE_AFTER
+                    >= (2.0 if self._install_mode else STREAM_FORCE_ENCODE_AFTER)
                     or width != self._last_req_width)
             if idle:
                 self._stop.wait(0.2)
@@ -1328,7 +1426,11 @@ class FrameBroker:
             try:
                 with self._cond:
                     self._last_req_width = width
-                result = self._capture(width, quality, prev_thumb, force)
+                try:
+                    result = self._capture(width, quality, prev_thumb, force,
+                                           cheap=install)
+                except TypeError:
+                    result = self._capture(width, quality, prev_thumb, force)
                 if result is None:      # legacy fake/None = failure
                     failure = CAPTURE_FAILED
             except CaptureUnavailable as exc:
@@ -1387,13 +1489,13 @@ class FrameBroker:
                     self._capture_ms_ema = (
                         capture_ms if not self._capture_ms_ema
                         else 0.7 * self._capture_ms_ema + 0.3 * capture_ms)
-                    self._check_pc_load_locked()
-                    slow = self._capture_ms_ema > 250 or self._pc_busy
+                    slow = self._install_mode or  self._capture_ms_ema > 250 or self._pc_busy
                     self._set_state_locked(CAPTURE_BUSY if slow else CAPTURE_OK)
                     # Adaptive pace: ~10 fps normally, down to ~2 fps
                     # while capture itself is slow / PC saturated —
                     # frames keep flowing, server never blocks.
                     self._target_period = (
+                        STREAM_INSTALL_PERIOD if self._install_mode else
                         STREAM_BUSY_PERIOD if slow else
                         max(STREAM_TARGET_PERIOD,
                             min(STREAM_BUSY_PERIOD, elapsed * 1.2)))
@@ -1686,8 +1788,12 @@ class RemoteServer:
                             "reason": health["state"],
                             "retry_ms": 500,
                             "seq": health["seq"],
+                            "install_mode": health.get("install_mode", False),
+                            "installer": health.get("installer", ""),
                         }, headers={"X-Capture-State": health["state"],
-                                    "X-Frame-Seq": health["seq"]})
+                                    "X-Frame-Seq": health["seq"],
+                                    "X-Install-Mode": "1" if health.get("install_mode") else "0",
+                                    "X-Installer": health.get("installer", "")})
                     headers = {
                         "X-Frame-Seq": frame["seq"],
                         "X-Frame-Ts": frame["ts_ms"],
@@ -1697,6 +1803,8 @@ class RemoteServer:
                         "X-Capture-State": frame["state"],
                         "X-Stream-Profile": f"{frame['profile'][0]}x"
                                             f"q{frame['profile'][1]}",
+                        "X-Install-Mode": "1" if frame.get("install_mode") else "0",
+                        "X-Installer": frame.get("installer", ""),
                     }
                     if not frame["changed"]:
                         return self._send(304, b"", "image/jpeg", headers)
@@ -1723,6 +1831,12 @@ class RemoteServer:
                     return self._send(200, {"events": recent_events(50),
                                             "version": __version__})
                 if url.path == "/api/status":
+                    _inst = outer.broker.install_info()
+                    if _inst["install_mode"]:
+                        return self._send(200, {
+                            "host": outer.hostname, "install_mode": True,
+                            "installer": _inst["installer"],
+                            "paused": "status paused during install"})
                     info = outer._cached("status", 2.0, system_info)
                     uptime = int(time.time() - psutil.boot_time()) if psutil else 0
                     return self._send(200, {
@@ -1737,6 +1851,8 @@ class RemoteServer:
                         "uptime_h": round(uptime / 3600, 1),
                     })
                 if url.path == "/api/apps":
+                    if outer.broker.install_info()["install_mode"]:
+                        return self._send(200, [])
                     from .windows_api import PROTECTED_PROCESSES
 
                     rows = [dict(r) for r in
@@ -1748,6 +1864,8 @@ class RemoteServer:
                 if url.path == "/api/launchers":
                     return self._send(200, sorted(LAUNCHERS))
                 if url.path == "/api/files/pending":
+                    if outer.broker.install_info()["install_mode"]:
+                        return self._send(200, [])
                     device = self._device()
                     return self._send(200, outer.outgoing.pending_for(device["device_id"]))
                 if url.path.startswith("/api/files/download/"):
@@ -1841,14 +1959,14 @@ class RemoteServer:
                 inj = outer.injector
                 worker = outer.input_worker
 
-                def run_input(fn, timeout=3.0):
-                    return worker.submit(fn, timeout=timeout)
+                def run_input(fn, timeout=3.0, priority=1):
+                    return worker.submit(fn, timeout=timeout, priority=priority)
 
                 try:
                     if url.path == "/api/input-test":
                         # Phone "Test touch": move PC cursor + back,
                         # report moved/blocked with the real reason.
-                        result = run_input(inj.self_test, timeout=5)
+                        result = run_input(inj.self_test, timeout=5, priority=0)
                         _fg = result.get("foreground", {}) or {}
                         log_event(
                             "input_test",
@@ -1867,13 +1985,13 @@ class RemoteServer:
                             None if x is None else float(x),
                             None if y is None else float(y),
                             "right" if data.get("button") == "right" else "left",
-                            bool(data.get("double"))))
+                            bool(data.get("double"))), priority=0)
                     elif url.path == "/api/move":
                         run_input(lambda: inj.move_by(
-                            float(data.get("dx", 0)), float(data.get("dy", 0))))
+                            float(data.get("dx", 0)), float(data.get("dy", 0))), priority=2)
                     elif url.path == "/api/moveto":
                         run_input(lambda: inj.move_to(
-                            float(data.get("x", 0)), float(data.get("y", 0))))
+                            float(data.get("x", 0)), float(data.get("y", 0))), priority=2)
                     elif url.path == "/api/mouse":
                         run_input(lambda: inj.mouse_button(
                             "down" if data.get("action") == "down" else "up",
@@ -1881,12 +1999,12 @@ class RemoteServer:
                     elif url.path == "/api/scroll":
                         n = max(1, min(10, int(data.get("n", 3))))
                         delta = 120 * n * (1 if int(data.get("d", 1)) > 0 else -1)
-                        run_input(lambda: inj.scroll(delta))
+                        run_input(lambda: inj.scroll(delta), priority=2)
                     elif url.path == "/api/key":
-                        run_input(lambda: inj.press(str(data.get("key", ""))))
+                        run_input(lambda: inj.press(str(data.get("key", ""))), priority=0)
                     elif url.path == "/api/type":
                         text = str(data.get("text", ""))
-                        run_input(lambda: inj.type_text(text), timeout=8)
+                        run_input(lambda: inj.type_text(text), timeout=8, priority=0)
                     elif url.path == "/api/power":
                         if not power_action(str(data.get("action", ""))):
                             return self._send(400, {"error": "bad action"})

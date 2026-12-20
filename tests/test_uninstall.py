@@ -184,11 +184,11 @@ class LeftoverTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "0.2.6")
+        self.assertEqual(__version__, "0.2.7")
         build = (Path(__file__).resolve().parents[1] /
                  "android" / "build.sh").read_text()
-        self.assertIn('VERSION_NAME="0.2.6"', build)
-        self.assertIn("VERSION_CODE=18", build)
+        self.assertIn('VERSION_NAME="0.2.7"', build)
+        self.assertIn("VERSION_CODE=19", build)
 
 
 if __name__ == "__main__":

@@ -145,6 +145,8 @@ class MainActivity : Activity() {
     @Volatile private var lastRediscoveryMs = 0L
     @Volatile private var rediscovering = false
     @Volatile private var lastInputBlockedToastAt = 0L
+    @Volatile private var installMode = false
+    @Volatile private var installerName = ""
     private var appsBox: LinearLayout? = null
     private var launchersBox: LinearLayout? = null
     private var lastBitmap: Bitmap? = null
@@ -428,7 +430,7 @@ class MainActivity : Activity() {
         }
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.6 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.7 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -752,6 +754,18 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun noteInstallHeaders(conn: HttpURLConnection) {
+        installMode = conn.getHeaderField("X-Install-Mode") == "1"
+        installerName = conn.getHeaderField("X-Installer") ?: ""
+        if (installMode) ui.post {
+            val msg = "⏳ Install চলছে" +
+                (if (installerName.isNotEmpty()) " ($installerName)" else "") +
+                " — screen ধীর, touch কাজ করবে"
+            if (inControl) statusView?.text = msg
+            fsAgeView?.text = msg
+        }
+    }
+
     /**
      * Ask the PC "are you alive?" independently of screen capture.
      * Returns the capture-state notice when health answers (PC alive,
@@ -796,7 +810,7 @@ class MainActivity : Activity() {
     }
 
     /** Fire-and-forget ordered command; errors toast (throttled), 401 returns to pairing. */
-    private fun send(path: String, body: JSONObject = JSONObject(), label: String? = null) {
+    private fun send(path: String, body: JSONObject = JSONObject(), label: String? = null, retry: Int = 0) {
         cmdExec.execute {
             try {
                 val (code, resp) = api("POST", path, body.toString())
@@ -812,6 +826,14 @@ class MainActivity : Activity() {
                         val reason = try {
                             JSONObject(resp).optString("reason")
                         } catch (e: Exception) { "" }
+                        // 0.2.7 touch retry: busy/timeout during
+                        // install retries once automatically.
+                        if (retry == 0 && reason != "foreground_elevated" &&
+                            path in setOf("/api/click", "/api/key", "/api/type")) {
+                            Thread.sleep(700)
+                            send(path, body, label, retry = 1)
+                            return@execute
+                        }
                         val msg = if (reason == "foreground_elevated")
                             "🔐 সামনের app Administrator হিসেবে " +
                                 "চলছে। PC-তে WinCare-এর Administrator " +
@@ -975,7 +997,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.2.6 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.2.7 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -1655,6 +1677,7 @@ class MainActivity : Activity() {
                     conn.useCaches = false
                     conn.setRequestProperty("Authorization", "Bearer $token")
                     val code = conn.responseCode
+                    noteInstallHeaders(conn)
                     when {
                         code == 401 -> {
                             val errBody = try {
@@ -1813,7 +1836,7 @@ class MainActivity : Activity() {
                 } finally {
                     activeScreenConn = null
                 }
-                if (started - lastStatusAt > 5000) { lastStatusAt = started; loadStatus() }
+                if (!installMode && started - lastStatusAt > 5000) { lastStatusAt = started; loadStatus() }
                 val elapsed = System.currentTimeMillis() - started
                 try { Thread.sleep(StreamLogic.pollDelayMs(elapsed, unchanged)) }
                 catch (e: InterruptedException) { break }
@@ -2036,7 +2059,7 @@ class MainActivity : Activity() {
         filePolling = true
         Thread {
             while (filePolling) {
-                if (token.isNotEmpty() && host.isNotEmpty() && !transferActive) {
+                if (!installMode && token.isNotEmpty() && host.isNotEmpty() && !transferActive) {
                     checkPendingFiles(manual = false)
                 }
                 try { Thread.sleep(5000) } catch (e: InterruptedException) { break }
@@ -2256,7 +2279,7 @@ class MainActivity : Activity() {
                 }
                 // Oldest-first plain text for copying/sending.
                 logText = (listOf(
-                    "WinCare Pro 0.2.6 connection log — $host:$port" +
+                    "WinCare Pro 0.2.7 connection log — $host:$port" +
                         if (pcHostname.isNotEmpty()) " ($pcHostname)" else "") +
                     lines.reversed()).joinToString("\n")
                 ui.post {
@@ -2274,7 +2297,7 @@ class MainActivity : Activity() {
 
     // ---------- status / apps / launchers ----------
     private fun loadStatus() {
-        if (token.isEmpty() || host.isEmpty()) return
+        if (installMode || token.isEmpty() || host.isEmpty()) return
         ioExec.execute {
             try {
                 val (code, resp) = api("GET", "/api/status")
@@ -2324,6 +2347,7 @@ class MainActivity : Activity() {
     }
 
     private fun loadApps() {
+        if (installMode) { toast("⏳ Install চলছে — শেষ হলে app list আসবে", true); return }
         if (token.isEmpty() || host.isEmpty()) return
         ioExec.execute {
             try {
@@ -2746,7 +2770,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.2.6", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.2.7", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -2848,7 +2872,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.2.6 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.2.7 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }
