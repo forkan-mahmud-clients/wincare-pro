@@ -44,6 +44,7 @@ class InstallModeTests(unittest.TestCase):
    time.sleep(.15); n["n"]+=1
    assert cheap is True and w==800 and q==50
    return b"\xff\xd8f%d"%n["n"],w,450,bytes([n["n"]%250])*10
+  old=self.rs.detect_installer; self.rs.detect_installer=lambda:(True,"msiexec.exe")
   b=self.rs.FrameBroker(capture_fn=cap); b._install_mode=True; b.start()
   try:
    seqs=[]; end=time.monotonic()+3
@@ -51,7 +52,7 @@ class InstallModeTests(unittest.TestCase):
     fr=b.request(since=seqs[-1] if seqs else 0,wait_s=.6)
     if fr and fr["changed"]: seqs.append(fr["seq"]); self.assertTrue(fr["install_mode"])
    self.assertGreaterEqual(len(seqs),3)
-  finally: b.stop()
+  finally: b.stop(); self.rs.detect_installer=old
  def test_version_and_phone_pause(self):
   from pccleaner import __version__; self.assertEqual(__version__,"0.2.7")
   kt=(ROOT/"android/app/src/main/java/com/dgrowth/wincarepro/MainActivity.kt").read_text(encoding="utf-8")
