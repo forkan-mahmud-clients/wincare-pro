@@ -150,7 +150,7 @@ class ListAndResolveTests(InstallLaunchCase):
             ["msiexec.exe", "/i", str(Path("C:/x/tool.msi"))])
         self.assertEqual(
             self.il.launch_command(Path("/x/Setup.exe")),
-            ["/x/Setup.exe"])
+            [str(Path("/x/Setup.exe"))])
 
 
 class LaunchTests(InstallLaunchCase):
