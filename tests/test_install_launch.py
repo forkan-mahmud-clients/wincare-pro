@@ -147,9 +147,7 @@ class ListAndResolveTests(InstallLaunchCase):
     def test_msi_command_and_exe_command(self):
         self.assertEqual(
             self.il.launch_command(Path("C:/x/tool.msi")),
-            ["msiexec.exe", "/i", "C:/x/tool.msi"]
-            if os.name == "nt" else
-            ["msiexec.exe", "/i", "C:/x/tool.msi"])
+            ["msiexec.exe", "/i", str(Path("C:/x/tool.msi"))])
         self.assertEqual(
             self.il.launch_command(Path("/x/Setup.exe")),
             ["/x/Setup.exe"])
