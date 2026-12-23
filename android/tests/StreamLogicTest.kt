@@ -80,7 +80,7 @@ fun main() {
     expect(StreamLogic.noticeMessage(StreamLogic.Notice.PC_BUSY),
         "⏳ PC busy — নিজে ফিরবে", "short busy pill")
     expect(StreamLogic.noticeMessage(StreamLogic.Notice.SECURE_DESKTOP),
-        "🔐 PC-তে approve — নিজে ফিরবে", "short permission pill")
+        "🔐 PC-তে approve করুন — তারপর নিজে ফিরবে", "short permission pill")
     expect(StreamLogic.noticeMessage(StreamLogic.Notice.NONE), "",
         "no notice, no message")
 
@@ -100,7 +100,7 @@ fun main() {
     // Pill: busy/permission wins once truly stale (>3s no good frame).
     expect(StreamLogic.ageLabel(20_000, 10_000, 10_000,
         StreamLogic.Notice.SECURE_DESKTOP, 10_000),
-        "🔐 PC-তে approve — নিজে ফিরবে", "secure pill beats reconnecting")
+        "🔐 PC-তে approve করুন — তারপর নিজে ফিরবে", "secure pill beats reconnecting")
     expect(StreamLogic.ageLabel(20_000, 10_000, 10_000,
         StreamLogic.Notice.PC_BUSY, 10_000),
         "⏳ PC busy — নিজে ফিরবে", "busy pill beats reconnecting")

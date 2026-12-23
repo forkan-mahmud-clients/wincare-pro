@@ -40,6 +40,29 @@ object FullscreenMath {
     fun isTap(heldMs: Long, maxMovedPx: Float, slopPx: Float): Boolean =
         heldMs < LONG_PRESS_MS && maxMovedPx <= slopPx
 
+    /** Second tap within this window (and near the first) = double-tap.
+     *  Windows' own double-click time is 500 ms by default; 400 ms on the
+     *  phone leaves margin, and the second tap is sent as ONE server-side
+     *  double=true click so network jitter cannot split it. */
+    const val DOUBLE_TAP_MS = 400L
+
+    /**
+     * Is this tap the second half of a double-tap? [prevAtMs] <= 0 means no
+     * previous tap. Positions are in the same space for both taps (direct:
+     * finger px; trackpad: cursor px). The first tap is always sent
+     * immediately as a single click (no delay, per the user's rule); when
+     * this returns true the second tap is sent as double=true, so Windows
+     * receives a true double-click and opens the icon/app.
+     */
+    fun isDoubleTap(prevAtMs: Long, prevX: Float, prevY: Float,
+                    nowMs: Long, x: Float, y: Float, slopPx: Float): Boolean {
+        if (prevAtMs <= 0L) return false
+        val dt = nowMs - prevAtMs
+        if (dt < 0L || dt > DOUBLE_TAP_MS) return false
+        val dx = x - prevX; val dy = y - prevY
+        return dx * dx + dy * dy <= slopPx * slopPx
+    }
+
     /** Right-click only on a deliberate still hold; any drift cancels it. */
     fun shouldLongPress(heldMs: Long, maxMovedPx: Float, slopPx: Float): Boolean =
         heldMs >= LONG_PRESS_MS && maxMovedPx <= slopPx

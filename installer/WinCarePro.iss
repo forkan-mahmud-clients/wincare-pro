@@ -4,7 +4,7 @@
 ; by install, upgrade or uninstall.
 
 #define AppName "WinCare Pro"
-#define AppVersion "0.3.1"
+#define AppVersion "0.3.2"
 #define AppPublisher "Forkan Mahmud"
 #define AppExe "WinCare Pro.exe"
 
@@ -57,12 +57,13 @@ Name: "{autodesktop}\WinCare Pro"; Filename: "{app}\{#AppExe}"; Tasks: desktopic
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""WinCare Pro Mobile Control"""; Flags: runhidden waituntilterminated; Tasks: firewall; StatusMsg: "Refreshing Mobile Control firewall rules..."
 Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""WinCare Pro Mobile Control"" dir=in action=allow protocol=TCP localport=8765 profile=private,public remoteip=localsubnet program=""{app}\{#AppExe}"""; Flags: runhidden waituntilterminated; Tasks: firewall; StatusMsg: "Setting up Mobile Control firewall rule..."
 Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""WinCare Pro Mobile Control"" dir=in action=allow protocol=UDP localport=8765 profile=private,public remoteip=localsubnet program=""{app}\{#AppExe}"""; Flags: runhidden waituntilterminated; Tasks: firewall; StatusMsg: "Setting up Mobile Control discovery rule..."
-; 0.3.1 SYSTEM service (AnyDesk model): registers/refreshes the
-; LocalSystem service so the UAC secure desktop is capturable and
-; clickable from the phone. Installer is already elevated, so no
-; extra prompt. Respects a previous Turn OFF (if-wanted).
-Filename: "{app}\{#AppExe}"; Parameters: "--install-remote-service-if-wanted"; Flags: runhidden waituntilterminated; StatusMsg: "Setting up Mobile Control service mode (UAC screen on phone)..."
-Filename: "{app}\{#AppExe}"; Parameters: "--register-remote-task-if-wanted"; Flags: runhidden waituntilterminated; StatusMsg: "Setting up Mobile Control Administrator fallback..."
+; Administrator mode: highest-privileges scheduled task, so the
+; phone can tap inside installer windows and Install app launches
+; installers already elevated (no UAC approve screen). Installer
+; is already elevated, so no extra prompt. Respects a previous
+; Turn OFF (if-wanted). No SYSTEM service is ever installed; a
+; pre-release test service is only stopped + deleted (below).
+Filename: "{app}\{#AppExe}"; Parameters: "--register-remote-task-if-wanted"; Flags: runhidden waituntilterminated; StatusMsg: "Setting up Mobile Control Administrator mode..."
 ; 0.2.2: if Mobile Control was ON, restore a VERIFIED listening
 ; server (task first, immediate fallback spawn) before finishing —
 ; the 0.2.1 update killed the old server and left the phone with
@@ -89,13 +90,15 @@ begin
       leaving the old version serving the phone. The post-install
       --register-remote-task-if-wanted re-creates/enables it with
       the current exe path. }
-    { 0.3.1: stop the SYSTEM service first — its supervisor
-      would respawn the OLD agent mid-install and lock the exe.
-      Post-install --install-remote-service-if-wanted refreshes
-      the binPath to the new exe and starts it again. }
+    { Cleanup only: a pre-release 0.3.1 test build briefly
+      installed a SYSTEM service. Stop + DELETE it here so it
+      cannot respawn an old agent or lock the exe. This
+      installer never creates or starts a service. }
     Exec('sc.exe', 'stop WinCareProMobileControl',
          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(700);
+    Exec('sc.exe', 'delete WinCareProMobileControl',
+         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('schtasks.exe', '/change /tn "WinCare Pro Mobile Control (Admin)" /disable',
          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('schtasks.exe', '/end /tn "WinCare Pro Mobile Control (Admin)"',
@@ -114,8 +117,8 @@ end;
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""WinCare Pro Mobile Control"""; Flags: runhidden; RunOnceId: "RemoveFirewallRule"
 Filename: "reg"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v ""WinCare Pro Mobile Control"" /f"; Flags: runhidden; RunOnceId: "RemoveMobileControlAutostart"
 Filename: "schtasks"; Parameters: "/delete /tn ""WinCare Pro Mobile Control (Admin)"" /f"; Flags: runhidden; RunOnceId: "RemoveMobileControlAdminTask"
-; 0.3.1: uninstall leaves nothing SYSTEM behind — stop + delete
-; the service (agent dies with it) before files are removed.
+; Cleanup only: stop + delete the dropped pre-release test
+; service if present, before files are removed.
 Filename: "sc"; Parameters: "stop WinCareProMobileControl"; Flags: runhidden; RunOnceId: "StopMobileControlService"
 Filename: "sc"; Parameters: "delete WinCareProMobileControl"; Flags: runhidden; RunOnceId: "RemoveMobileControlService"
 

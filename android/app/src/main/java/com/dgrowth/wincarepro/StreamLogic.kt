@@ -15,8 +15,10 @@ package com.dgrowth.wincarepro
  * 0.1.7 install resilience: installing an app on the PC used to
  * leave the phone on "Reconnecting to PC…" over the last frame.
  * The PC now reports WHY the screen cannot be captured
- * (secure_desktop = UAC permission prompt on a non-SYSTEM PC
- * (0.3.1 SYSTEM service agent captures/clicks it like AnyDesk); pc_busy = install/antivirus saturating the PC;
+ * (secure_desktop = UAC permission prompt on the PC — never
+ * captured or clicked from the phone, by design; installers
+ * launched via 📦 Install app open elevated so no prompt
+ * appears at all; pc_busy = install/antivirus saturating the PC;
  * capture_failed) via 503 screen_busy + X-Capture-State, and
  * /api/health answers independently of capture. While health says
  * the PC is alive the phone waits patiently with a clear message
@@ -94,7 +96,7 @@ object StreamLogic {
 
     /** Short pill text for the fullscreen frame-age label. */
     fun noticePill(notice: Notice): String = when (notice) {
-        Notice.SECURE_DESKTOP -> "🔐 PC-তে approve করুন — Service mode ON হলে UAC মোবাইলেই আসবে"
+        Notice.SECURE_DESKTOP -> "🔐 PC-তে approve করুন — তারপর নিজে ফিরবে"
         Notice.PC_BUSY -> "⏳ PC busy — নিজে ফিরবে"
         Notice.RECONNECTING -> "🔄 Reconnecting…"
         Notice.NONE -> ""

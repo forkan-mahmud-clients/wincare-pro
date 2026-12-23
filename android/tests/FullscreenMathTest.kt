@@ -222,5 +222,21 @@ fun main() {
         FullscreenMath.MODE_FIT), 0.5, 0.5, "fit mode centre")
 
 
+    // ---- 0.3.2 double-tap detection (double-tap = app open) ----
+    val slop48 = 144f  // dp(48) at density 3
+    check(FullscreenMath.isDoubleTap(1000L, 500f, 500f, 1300L, 510f, 495f, slop48)) {
+        "second tap 300ms later near first = double-tap" }; passed++
+    check(FullscreenMath.isDoubleTap(1000L, 500f, 500f, 1400L, 500f, 500f, slop48)) {
+        "exactly 400ms = double-tap" }; passed++
+    check(!FullscreenMath.isDoubleTap(1000L, 500f, 500f, 1401L, 500f, 500f, slop48)) {
+        "401ms later = two single taps" }; passed++
+    check(!FullscreenMath.isDoubleTap(1000L, 500f, 500f, 1200L, 900f, 500f, slop48)) {
+        "far second tap = single" }; passed++
+    check(!FullscreenMath.isDoubleTap(0L, 500f, 500f, 1200L, 500f, 500f, slop48)) {
+        "no previous tap = single" }; passed++
+    check(!FullscreenMath.isDoubleTap(1000L, 500f, 500f, 900L, 500f, 500f, slop48)) {
+        "time going backwards = single" }; passed++
+    check(FullscreenMath.DOUBLE_TAP_MS == 400L) { "double-tap window 400ms" }; passed++
+
     println("FullscreenMathTest: $passed passed")
 }

@@ -78,22 +78,11 @@ def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "--fix-firewall":
         from pccleaner.server_process import fix_firewall_helper
         return fix_firewall_helper()
-    # 0.3.1 SYSTEM service mode (AnyDesk model): service
-    # supervisor + install/uninstall one-shots. The service
-    # spawns the server agent in the console session as SYSTEM
-    # so the UAC secure desktop is capturable/clickable.
-    if len(sys.argv) > 1 and sys.argv[1] == "--remote-service":
-        from pccleaner.service_host import run_service
-        return run_service()
-    if len(sys.argv) > 1 and sys.argv[1] == "--install-remote-service":
-        from pccleaner.service_host import install_service_helper
-        return install_service_helper()
-    if len(sys.argv) > 1 and sys.argv[1] == "--install-remote-service-if-wanted":
-        from pccleaner.service_host import install_service_helper
-        return install_service_helper(if_wanted=True)
-    if len(sys.argv) > 1 and sys.argv[1] == "--uninstall-remote-service":
-        from pccleaner.service_host import uninstall_service_helper
-        return uninstall_service_helper()
+    # No SYSTEM service mode: the UAC secure desktop is never
+    # captured or clicked. Installing fully from the phone
+    # works by launching the installer from the elevated
+    # Administrator-mode server (Install app), so no approve
+    # screen appears at all.
     if len(sys.argv) > 1 and sys.argv[1] == "--ensure-remote-running":
         from pccleaner.server_process import ensure_remote_helper
         return ensure_remote_helper()

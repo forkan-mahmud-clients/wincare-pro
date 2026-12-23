@@ -1838,10 +1838,10 @@ class MainWindow(QMainWindow):
         # phone touch works inside installer windows too. One
         # Windows prompt at first enable, never per use.
         self.admin_mode_label = label(
-            "🛡 Service mode (UAC screen on phone): —", "muted")
+            "🛡 Administrator mode: —", "muted")
         status_card.layout().addWidget(self.admin_mode_label)
         self.admin_mode_btn = QPushButton(
-            "🛡 Enable Service mode now (one Windows prompt)")
+            "🛡 Enable Administrator mode now (one Windows prompt)")
         self.admin_mode_btn.setProperty("class", "green")
         self.admin_mode_btn.clicked.connect(self.enable_admin_mode)
         status_card.layout().addWidget(self.admin_mode_btn)
@@ -2103,27 +2103,25 @@ class MainWindow(QMainWindow):
             return
         self.settings["remote_was_on"] = True
         save_settings(self.settings)
-        if self.server.system:
+        if self.server.elevated:
             QMessageBox.information(
                 self, "WinCare Pro",
-                "🛡 Service mode is ON — Windows permission (UAC) "
-                "screen now comes on the phone too. Install apps "
-                "fully from mobile, Yes/Next/Finish included. "
-                "Windows will not ask again.")
-        elif self.server.elevated:
-            QMessageBox.information(
-                self, "WinCare Pro",
-                "🟡 Administrator mode is ON — installer touch "
-                "works, but the UAC screen still needs a PC "
-                "approve (service install declined/failed — see "
-                "Connection log).")
+                "🛡 Administrator mode is ON ✓ — install apps "
+                "fully from the phone with its 📦 Install app "
+                "button (Downloads / Desktop / WinCare Received): "
+                "the installer opens with permission already "
+                "granted, so no Windows approve screen appears "
+                "and Next/Finish work by phone touch. Windows "
+                "will not ask again.")
         else:
             QMessageBox.information(
                 self, "WinCare Pro",
-                "Service/Administrator mode is still OFF (prompt "
+                "Administrator mode is still OFF (prompt "
                 "declined or registration failed — see Connection "
                 "log). Mobile Control still works for normal "
-                "windows; touch cannot enter installer windows.")
+                "windows; touch cannot enter installer windows, "
+                "and Install app may show the approve screen "
+                "on this PC.")
         self.refresh_mobile()
 
     def fix_firewall(self):
@@ -2250,50 +2248,40 @@ class MainWindow(QMainWindow):
                 self.admin_mode_label.setText(
                     "🛡 Administrator mode: Windows only")
                 self.admin_mode_btn.setVisible(False)
-            elif self.server.running and self.server.system:
+            elif self.server.running and self.server.elevated:
                 # ON only ever from the live server report.
                 self.admin_mode_label.setText(
-                    "🛡 Service mode: ON ✓ (verified SYSTEM agent) — "
-                    "Windows permission (UAC) screen also comes on "
-                    "the phone; install apps fully from mobile")
+                    "🛡 Administrator mode: ON ✓ (verified "
+                    "elevated) — phone 📦 Install app opens "
+                    "installers with permission granted (no "
+                    "approve screen); Next/Finish by touch")
                 self.admin_mode_label.setStyleSheet(
                     "background:#14532d;color:#ffffff;font-weight:800;"
                     "padding:10px;border-radius:8px;")
                 self.admin_mode_btn.setVisible(False)
-            elif self.server.running and self.server.elevated:
-                self.admin_mode_label.setText(
-                    "🟡 Administrator mode: ON ✓ — installer touch "
-                    "works, but the Windows permission (UAC) screen "
-                    "still needs a PC approve. Enable Service mode "
-                    "below to get it on the phone too.")
-                self.admin_mode_label.setStyleSheet(
-                    "background:#713f12;color:#ffffff;font-weight:800;"
-                    "padding:10px;border-radius:8px;")
-                self.admin_mode_btn.setText(
-                    "🛡 Enable Service mode now "
-                    "(one Windows prompt)")
-                self.admin_mode_btn.setVisible(True)
             elif self.server.running:
                 # Red, unmissable: connected but touch blocked in
                 # installer windows (0.2.3 real test). One click
                 # restarts via task/UAC until elevated.
                 self.admin_mode_label.setText(
-                    "🔴 Service/Administrator mode: OFF — phone "
-                    "touch will NOT work inside installer windows. "
-                    "Tap the green button below and accept the one "
-                    "Windows prompt.")
+                    "🔴 Administrator mode: OFF — phone touch "
+                    "will NOT work inside installer windows and "
+                    "Install app may show the approve screen on "
+                    "this PC. Tap the green button below and "
+                    "accept the one Windows prompt.")
                 self.admin_mode_label.setStyleSheet(
                     "background:#7f1d1d;color:#ffffff;font-weight:900;"
                     "font-size:16px;padding:12px;border-radius:8px;")
                 self.admin_mode_btn.setText(
-                    "🛡 Enable Service mode now "
+                    "🛡 Enable Administrator mode now "
                     "(one Windows prompt)")
                 self.admin_mode_btn.setVisible(True)
             else:
                 self.admin_mode_label.setText(
-                    "🛡 Service mode: turns on with Mobile Control "
-                    "(one Windows prompt, first time only) — UAC "
-                    "screen then comes on the phone too")
+                    "🛡 Administrator mode: turns on with Mobile "
+                    "Control (one Windows prompt, first time "
+                    "only) — then install fully from the phone "
+                    "with 📦 Install app, no approve screen")
                 self.admin_mode_label.setStyleSheet("")
                 self.admin_mode_btn.setVisible(True)
         if hasattr(self, "firewall_label"):

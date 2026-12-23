@@ -88,7 +88,7 @@ class MainActivity : Activity() {
         private val RED = Color.parseColor("#DC2626")
         private val MUTED = Color.parseColor("#B9C7E8")
         private const val PREFS = "wincare"
-        const val APP_VERSION = "0.3.1"
+        const val APP_VERSION = "0.3.2"
     }
 
     private lateinit var prefs: SharedPreferences
@@ -444,7 +444,7 @@ class MainActivity : Activity() {
         }
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.3.1 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.3.2 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -831,17 +831,14 @@ class MainActivity : Activity() {
                     val healthJson = try { JSONObject(body ?: "") }
                         catch (e: Exception) { null }
                     val cap = healthJson?.optJSONObject("capture")
-                    // 0.3.1 SYSTEM service agent captures the UAC
-                    // secure desktop itself: consent.exe with
-                    // state ok / system=true is a LIVE picture,
-                    // not a pause. Only a non-system PC (fallback
-                    // task mode) maps consent to secure_desktop.
-                    val pcSystem = healthJson?.optBoolean("system") == true ||
-                        cap?.optBoolean("can_secure_desktop") == true
-                    val state = if (!pcSystem &&
-                        (cap?.optString("installer")
+                    // consent.exe = UAC approve screen on the PC.
+                    // It is never shown on the phone (by design):
+                    // wait patiently, it resumes after PC approve.
+                    // Installers launched via 📦 Install app open
+                    // elevated, so this screen does not appear.
+                    val state = if (cap?.optString("installer")
                             ?.lowercase() == "consent.exe" ||
-                        cap?.optBoolean("secure_desktop") == true))
+                        cap?.optBoolean("secure_desktop") == true)
                         "secure_desktop" else cap?.optString("state")
                     val notice = StreamLogic.noticeForReason(state)
                     // Alive but state ok/unknown while screen failed:
@@ -858,7 +855,8 @@ class MainActivity : Activity() {
     }
 
     /** Fire-and-forget ordered command; errors toast (throttled), 401 returns to pairing. */
-    private fun send(path: String, body: JSONObject = JSONObject(), label: String? = null, retry: Int = 0) {
+    private fun send(path: String, body: JSONObject = JSONObject(), label: String? = null, retry: Int = 0,
+                     allowRetry: Boolean = true) {
         cmdExec.execute {
             try {
                 val (code, resp) = api("POST", path, body.toString())
@@ -876,7 +874,7 @@ class MainActivity : Activity() {
                         } catch (e: Exception) { "" }
                         // 0.2.8 touch retry: busy/timeout during
                         // install retries once automatically.
-                        if (retry == 0 && reason != "foreground_elevated" &&
+                        if (allowRetry && retry == 0 && reason != "foreground_elevated" &&
                             reason != "secure_desktop" &&
                             path in setOf("/api/click", "/api/key", "/api/type")) {
                             Thread.sleep(700)
@@ -884,15 +882,16 @@ class MainActivity : Activity() {
                             return@execute
                         }
                         val msg = if (reason == "secure_desktop")
-                            "🔐 PC-তে approve করুন — Service mode " +
-                                "ON থাকলে UAC screen মোবাইলেই " +
-                                "আসতো। PC-তে WinCare-এ Service " +
-                                "mode enable করুন।"
+                            "🔐 PC-তে approve করুন — এই screen " +
+                                "মোবাইলে আসে না। পরেরবার 📦 Install " +
+                                "app বাটন দিয়ে installer খুলুন, " +
+                                "তাহলে approve screen আসবেই না।"
                         else if (reason == "foreground_elevated")
                             "🔐 সামনের app Administrator হিসেবে " +
-                                "চলছে। PC-তে WinCare-এর Service " +
-                                "mode ON করুন (একবার prompt) — তাহলে " +
-                                "এখানেও touch কাজ করবে।"
+                                "চলছে। PC-তে WinCare-এর " +
+                                "Administrator mode ON করুন (একবার " +
+                                "prompt) — তাহলে এখানেও touch " +
+                                "কাজ করবে।"
                         else
                             "⏳ PC busy — touch পৌঁছায়নি, আবার চাপুন " +
                                 "($reason)"
@@ -937,11 +936,15 @@ class MainActivity : Activity() {
         root.addView(button("👆 Test touch — touch কাজ করে কিনা দেখুন", GREEN) {
             testTouch()
         }, lp(top = 10))
+        root.addView(bigButton(
+            "📦 Install app — মোবাইল থেকে PC-তে install করুন", GREEN) {
+            openInstallApp()
+        }, lp(top = 10))
 
         // Live screen
         val screenCard = card()
         screenCard.addView(text("PC Screen", 17f, true))
-        screenCard.addView(text("Tap screen for full screen · Tap = click · Drag = scroll · Hold = right-click",
+        screenCard.addView(text("Tap screen for full screen · Tap = click · Double-tap = app open · Drag = scroll · Hold = right-click",
             12f, false, MUTED), lp(top = 2, bottom = 8))
         val iv = ImageView(this)
         iv.scaleType = ImageView.ScaleType.FIT_CENTER
@@ -1051,7 +1054,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.3.1 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.3.2 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -1312,6 +1315,22 @@ class MainActivity : Activity() {
             clickAt(fsCursorX, fsCursorY, "right") })
         bar.addView(fsBtn("⬆", "Scroll up") { send("/api/scroll", JSONObject().put("d", 1).put("n", 3), "Scroll") })
         bar.addView(fsBtn("⬇", "Scroll down") { send("/api/scroll", JSONObject().put("d", -1).put("n", 3), "Scroll") })
+        // Close app (0.3.2): Alt+F4 closes the PC's front app. Labelled
+        // "Close" in orange, wider than the icon buttons, so it can never
+        // be mistaken for the red ✕ fullscreen-exit below it. No confirm,
+        // and allowRetry=false: a retried Alt+F4 would close the NEXT app.
+        val closeAppBtn = button("⏻ Close", Color.rgb(180, 83, 9)) {
+            send("/api/key", JSONObject().put("key", "alt+f4"), "Close app",
+                allowRetry = false)
+            toast("PC-র সামনের app বন্ধ পাঠানো হয়েছে (Close app)", true)
+            showFsToolbar(1400)
+        }
+        closeAppBtn.textSize = 12f
+        closeAppBtn.contentDescription = "Close app on PC"
+        closeAppBtn.background = rounded(Color.argb(215, 180, 83, 9), 22)
+        closeAppBtn.setPadding(0, 0, 0, 0)
+        closeAppBtn.layoutParams = LinearLayout.LayoutParams(dp(58), dp(44))
+        bar.addView(closeAppBtn)
         val exitBtn = button("✕", RED) { closeFullscreen() }
         exitBtn.textSize = 17f
         exitBtn.contentDescription = "Exit full screen"
@@ -1399,8 +1418,9 @@ class MainActivity : Activity() {
         frame.addView(kbBar, kbLp)
 
         setContentView(frame)
-        toast(if (fsTrackpad) "Full screen · drag = move cursor · tap = click · hold = right-click"
-            else "Full screen · tap = click · drag = scroll · hold = right-click · pinch = zoom", true)
+        toast(if (fsTrackpad)
+            "Full screen · tap = click · double-tap = app open · drag = move cursor · hold = right-click · ⏻ Close বাটন = app বন্ধ"
+            else "Full screen · tap = click · double-tap = app open · drag = scroll · hold = right-click · pinch = zoom · ⏻ Close বাটন = app বন্ধ", true)
     }
 
     private fun closeFullscreen() {
@@ -1444,7 +1464,13 @@ class MainActivity : Activity() {
         var twoFingerY = 0f; var scrollAccum = 0f
         var startSpan = 0f; var pinching = false; var panning = false
         var longRunnable: Runnable? = null
+        // Double-tap (0.3.2): last tap's time + target position. Direct:
+        // finger px; trackpad: cursor px. Cleared by any other gesture so
+        // a scroll/pinch/hold between taps can never fake a double-tap.
+        var lastTapAt = 0L; var lastTapX = 0f; var lastTapY = 0f
+        var lastTapTrackpad = false
         val slop = dp(12).toFloat()
+        val doubleTapSlop = dp(48).toFloat()
 
         fun fracXY(px: Float, py: Float): Pair<Double, Double>? {
             val d = iv.drawable ?: return null
@@ -1492,6 +1518,7 @@ class MainActivity : Activity() {
                                 FullscreenMath.shouldLongPress(
                                     System.currentTimeMillis() - downAt, maxMoved, slop)) {
                             longFired = true
+                            lastTapAt = 0L
                             if (fullscreen) fsOverlay?.showRipple(downX, downY, RED)
                             if (fullscreen && fsTrackpad) {
                                 clickAt(fsCursorX, fsCursorY, "right")
@@ -1511,6 +1538,7 @@ class MainActivity : Activity() {
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     if (e.pointerCount == 2) {
                         multiTouch = true
+                        lastTapAt = 0L
                         cancelLong()
                         twoFingerY = (e.getY(0) + e.getY(1)) / 2f
                         startSpan = span(e); pinching = false; scrollAccum = 0f
@@ -1550,7 +1578,7 @@ class MainActivity : Activity() {
                         if (maxMoved > slop) cancelLong()
                         if (fullscreen && fsTrackpad) {
                             // Trackpad: drag moves the PC cursor, tap clicks there.
-                            if (!cursorDragging && moved > slop) cursorDragging = true
+                            if (!cursorDragging && moved > slop) { cursorDragging = true; lastTapAt = 0L }
                             if (cursorDragging) {
                                 val d = iv.drawable
                                 if (d != null) {
@@ -1570,7 +1598,7 @@ class MainActivity : Activity() {
                             }
                         } else if (fullscreen && FullscreenMath.isZoomed(fsScale)) {
                             // Zoomed: one finger pans the view instead of dragging on the PC.
-                            if (!panning && moved > slop) panning = true
+                            if (!panning && moved > slop) { panning = true; lastTapAt = 0L }
                             if (panning) {
                                 fsPanX += e.x - lastX; fsPanY += e.y - lastY
                                 applyFsTransform()
@@ -1581,6 +1609,7 @@ class MainActivity : Activity() {
                             // follows the finger. No click, no right-click.
                             if (!scrolling && moved > slop) {
                                 scrolling = true
+                                lastTapAt = 0L
                                 scrollAccum = 0f; lastMoveAt = System.currentTimeMillis()
                             }
                             if (scrolling) {
@@ -1645,15 +1674,42 @@ class MainActivity : Activity() {
                                 openFullscreen()
                             } else if (fsTrackpad) {
                                 // Immediate click at the cursor — no delay.
+                                // A second tap within 400 ms (cursor near
+                                // the same place) is sent as ONE
+                                // double=true click so Windows opens the
+                                // app/icon; the first tap already went as
+                                // a single click, so nothing is delayed.
                                 fsOverlay?.showRipple(e.x, e.y)
-                                clickAt(fsCursorX, fsCursorY)
+                                val tx = (fsCursorX * iv.width).toFloat()
+                                val ty = (fsCursorY * iv.height).toFloat()
+                                val now = System.currentTimeMillis()
+                                val dbl = lastTapTrackpad &&
+                                    FullscreenMath.isDoubleTap(lastTapAt,
+                                        lastTapX, lastTapY, now, tx, ty,
+                                        doubleTapSlop)
+                                clickAt(fsCursorX, fsCursorY, double = dbl)
+                                if (dbl) lastTapAt = 0L else {
+                                    lastTapAt = now; lastTapX = tx; lastTapY = ty
+                                    lastTapTrackpad = true
+                                }
                             } else {
                                 // Immediate click exactly where the finger
-                                // landed (down point, not lift drift).
+                                // landed (down point, not lift drift) —
+                                // small targets like a window's X stay
+                                // accurate. Double-tap as in trackpad mode.
                                 fsOverlay?.showRipple(downX, downY)
                                 fracXY(downX, downY)?.let { (x, y) ->
                                     fsCursorX = x; fsCursorY = y
-                                    clickAt(x, y)
+                                    val now = System.currentTimeMillis()
+                                    val dbl = !lastTapTrackpad &&
+                                        FullscreenMath.isDoubleTap(lastTapAt,
+                                            lastTapX, lastTapY, now, downX, downY,
+                                            doubleTapSlop)
+                                    clickAt(x, y, double = dbl)
+                                    if (dbl) lastTapAt = 0L else {
+                                        lastTapAt = now; lastTapX = downX
+                                        lastTapY = downY; lastTapTrackpad = false
+                                    }
                                 }
                                 fsOverlay?.invalidate()
                             }
@@ -1934,6 +1990,170 @@ class MainActivity : Activity() {
         var v = n.toDouble(); var i = 0
         while (v >= 1024 && i < units.size - 1) { v /= 1024; i++ }
         return if (i == 0) "$n B" else String.format(Locale.US, "%.1f %s", v, units[i])
+    }
+
+    // ---------- Install app (0.3.1): install fully from mobile ----------
+    // The UAC approve screen is never shown/clicked on the phone.
+    // Instead the PC server (Administrator mode = elevated)
+    // launches the installer, so it opens with permission already
+    // granted — no approve screen — and Next/Finish are ordinary
+    // windows tappable here. Only .exe/.msi in Downloads, Desktop
+    // and WinCare Received can launch, after a confirm dialog.
+    private fun openInstallApp() {
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.addView(text("📦 Install app", 20f, true), lp(bottom = 8))
+        if (token.isEmpty() || host.isEmpty()) {
+            root.addView(text("আগে PC-র সাথে pair করুন (Mobile Control), " +
+                "তারপর এখান থেকে PC-তে app install করতে পারবেন।",
+                15f, false, MUTED), lp(bottom = 12))
+            root.addView(button("📱 Pair with PC", GREEN) { openMobileControl() })
+            openWindow("Install app", "📦", root)
+            return
+        }
+        root.addView(text(
+            "PC-র Downloads, Desktop আর WinCare Received folder-এর " +
+            "সাম্প্রতিক installer (.exe/.msi) নিচে আসবে। একটা বেছে " +
+            "confirm করলেই PC-তে installer খুলবে — approve screen " +
+            "আসবে না, Next/Finish এখান থেকেই চাপুন।",
+            14f, false, MUTED), lp(bottom = 8))
+        root.addView(text(
+            "📤 Phone থেকে installer পাঠাতে Send Files দিয়ে পাঠান — " +
+            "WinCare Received-এ পড়বে, তারপর এই list-এ আসবে।",
+            14f, false, MUTED), lp(bottom = 12))
+        val status = text("Loading installers from PC…", 14f, false, MUTED)
+        root.addView(status, lp(bottom = 10))
+        val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
+        root.addView(box, lp(bottom = 12))
+        root.addView(row(
+            button("↻ Refresh", BLUE) { loadInstallers(box, status) },
+            button("📤 Send Files", CARD2) { openSendFiles() }
+        ), lp(bottom = 8))
+        root.addView(button("← Back — Mobile Control-এ ফিরুন", CARD2) {
+            showControl()
+        })
+        openWindow("Install app", "📦", root)
+        loadInstallers(box, status)
+    }
+
+    private fun loadInstallers(box: LinearLayout, status: TextView) {
+        if (token.isEmpty() || host.isEmpty()) return
+        status.text = "Loading installers from PC…"
+        ioExec.execute {
+            try {
+                val (code, resp) = api("GET", "/api/installers")
+                if (code == 401) { onUnauthorized(code, resp); return@execute }
+                if (code == 404) {
+                    ui.post { status.text =
+                        "⚠ PC-তে পুরনো WinCare চলছে — PC-তেও " +
+                        "v$APP_VERSION install করুন, তাহলে Install " +
+                        "app কাজ করবে।" }
+                    return@execute
+                }
+                if (code != 200) {
+                    ui.post { status.text = "Installer list আসেনি ($code) — Refresh চাপুন।" }
+                    return@execute
+                }
+                val o = JSONObject(resp)
+                rememberPcIdentity(o)
+                val elevated = o.optBoolean("elevated")
+                val arr = o.optJSONArray("installers") ?: JSONArray()
+                val rows = (0 until arr.length()).mapNotNull {
+                    arr.optJSONObject(it)
+                }
+                ui.post {
+                    status.text = if (elevated)
+                        "🟢 Administrator mode ON ✓ — installer " +
+                            "approve screen ছাড়াই খুলবে, " +
+                            "Next/Finish মোবাইলেই চাপুন।"
+                    else
+                        "⚠ Administrator mode ON নেই — PC-তে " +
+                            "WinCare খুলে Administrator mode ON " +
+                            "করুন, নাহলে approve screen PC-তেই " +
+                            "আসবে আর মোবাইল থেকে Next/Finish " +
+                            "চাপা যাবে না।"
+                    box.removeAllViews()
+                    if (rows.isEmpty()) {
+                        box.addView(text(
+                            "কোনো installer পাওয়া যায়নি। PC-র " +
+                            "Downloads/Desktop-এ .exe/.msi রাখুন, " +
+                            "অথবা Send Files দিয়ে phone থেকে " +
+                            "পাঠান — তারপর Refresh চাপুন।",
+                            14f, false, MUTED))
+                    }
+                    val fmt = SimpleDateFormat("d MMM, HH:mm",
+                        Locale.getDefault())
+                    rows.forEach { r ->
+                        val name = r.optString("name", "?")
+                        val folder = r.optString("folder", "")
+                        val label = r.optString("folder_label", folder)
+                        val size = fmtBytes(r.optLong("size", 0))
+                        val date = fmt.format(
+                            Date(r.optLong("mtime", 0) * 1000))
+                        box.addView(bigButton(
+                            "📦 $name\n$label · $size · $date", BLUE) {
+                            confirmInstall(folder, name, label,
+                                size, elevated)
+                        }, lp(bottom = 8))
+                    }
+                }
+            } catch (e: Exception) {
+                ui.post { status.text =
+                    "PC পাওয়া যাচ্ছে না — Wi-Fi/PC check করে Refresh চাপুন।" }
+            }
+        }
+    }
+
+    private fun confirmInstall(folder: String, name: String,
+                               label: String, size: String,
+                               elevated: Boolean) {
+        val warn = if (elevated)
+            "Installer approve screen ছাড়াই খুলবে। তারপর " +
+                "Mobile Control screen-এ Next/Finish চাপুন।"
+        else
+            "⚠ Administrator mode ON নেই: approve screen " +
+                "PC-তে আসতে পারে এবং মোবাইল থেকে Next/Finish " +
+                "চাপা নাও যেতে পারে। আগে PC-তে Administrator " +
+                "mode ON করা ভালো।"
+        AlertDialog.Builder(this)
+            .setTitle("📦 Install শুরু করবেন?")
+            .setMessage("$name\n$label · $size\n\n$warn")
+            .setPositiveButton("Install শুরু করুন") { _, _ ->
+                launchInstaller(folder, name)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun launchInstaller(folder: String, name: String) {
+        toast("⏳ $name PC-তে খুলছে…", true)
+        ioExec.execute {
+            try {
+                val body = JSONObject()
+                    .put("folder", folder)
+                    .put("name", name)
+                    .put("confirm", true)
+                val (code, resp) = api("POST", "/api/install-launch",
+                    body.toString())
+                when {
+                    code == 401 -> onUnauthorized(code, resp)
+                    code in 200..299 -> ui.post {
+                        toast("✅ Installer খুলেছে — Next/Finish " +
+                            "এখান থেকে চাপুন", true)
+                        showControl()
+                    }
+                    else -> {
+                        val err = try {
+                            JSONObject(resp).optString("error")
+                        } catch (e: Exception) { "" }
+                        toast("Install শুরু হয়নি ($code)" +
+                            if (err.isNotEmpty()) ": $err" else "", true)
+                    }
+                }
+            } catch (e: Exception) {
+                toast("PC পাওয়া যাচ্ছে না: " +
+                    (e.message ?: "network error"), true)
+            }
+        }
     }
 
     private fun openSendFiles() {
@@ -2342,7 +2562,7 @@ class MainActivity : Activity() {
         // Copyable text is never empty: before/without a fetch it
         // already holds a header (+ the error), so the buttons
         // below always have something real to copy/share.
-        var logText = "WinCare Pro 0.3.1 connection log — $host:$port" +
+        var logText = "WinCare Pro 0.3.2 connection log — $host:$port" +
             if (pcHostname.isNotEmpty()) " ($pcHostname)" else ""
         var loading = false
 
@@ -2383,7 +2603,7 @@ class MainActivity : Activity() {
                 loading = true
                 status.text = "⏳ Log লোড হচ্ছে…"
                 ioExec.execute {
-                    val headerLine = "WinCare Pro 0.3.1 connection log — $host:$port" +
+                    val headerLine = "WinCare Pro 0.3.2 connection log — $host:$port" +
                         if (pcHostname.isNotEmpty()) " ($pcHostname)" else ""
                     var statusMsg: String
                     var bodyText: String
@@ -2399,7 +2619,7 @@ class MainActivity : Activity() {
                             }
                             if (lines.isEmpty()) {
                                 statusMsg = "⚠ PC সাড়া দিয়েছে, কিন্তু log খালি। " +
-                                    "PC-তে WinCare 0.3.1 চালু করে আবার Refresh চাপুন।"
+                                    "PC-তে WinCare 0.3.2 চালু করে আবার Refresh চাপুন।"
                                 bodyText = headerLine + "\n(Log খালি — PC থেকে কোনো ঘটনা আসেনি।)"
                             } else {
                                 // API is newest-first; read oldest-first.
@@ -2787,6 +3007,7 @@ class MainActivity : Activity() {
             "🩺  PC Health" to { openPcTool("PC Health", "🩺",
                 "Live health signals from your PC are below.") },
             "📱  Mobile Control" to { openMobileControl() },
+            "📦  Install app" to { openInstallApp() },
             "📤  Send Files" to { openSendFiles() },
             "⚙️  Settings" to { openSettings() },
             "ℹ️  About" to { showAbout { showDesktop() } }
@@ -2925,7 +3146,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.3.1", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.3.2", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -3027,7 +3248,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.3.1 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.3.2 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }

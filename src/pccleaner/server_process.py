@@ -83,6 +83,15 @@ background processes on version mismatch before starting fresh,
 the scheduled task exe path is refreshed when stale, and the
 installer disables the task before killing processes so it cannot
 respawn during file replacement.
+
+Install app (0.3.1): the phone launches installers through this
+elevated server (Downloads/Desktop/WinCare Received, .exe/.msi,
+confirm required), so they open elevated and no UAC approve
+screen appears — full install from mobile, Next/Finish included,
+without ever capturing or clicking the secure desktop. A
+pre-release SYSTEM-service test design was dropped before
+release; remove_legacy_service() + the installer only clean it
+up (stop/delete), nothing installs a service.
 """
 from __future__ import annotations
 
@@ -102,8 +111,6 @@ from pathlib import Path
 
 from . import __version__
 from .connlog import log_event, recent_events
-from .service_host import (install_service, service_status,
-                           start_service, stop_service)
 from .storage import (atomic_write_text, data_dir,
                       ensure_data_dir, load_settings)
 
@@ -111,6 +118,12 @@ IS_WINDOWS = sys.platform.startswith("win")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "WinCare Pro Mobile Control"
 TASK_NAME = "WinCare Pro Mobile Control (Admin)"
+# A pre-release 0.3.1 test build briefly installed a SYSTEM
+# service (WinCareProMobileControl). That design was dropped
+# before release — the UAC secure desktop is never captured or
+# clicked. The only service code left is this cleanup: stop +
+# delete that test service if present, never install/start one.
+LEGACY_SERVICE_NAME = "WinCareProMobileControl"
 _CHILDREN: dict = {}  # pid -> Popen for processes we spawned (reaping)
 
 
@@ -123,6 +136,35 @@ def is_elevated() -> bool:
 
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
+        return False
+
+
+def remove_legacy_service(runner=None) -> bool:
+    """Cleanup only: stop + delete the dropped pre-release test
+    service if it exists. Never installs or starts a service.
+    Returns True when the service is gone (or never existed /
+    not Windows). Needs elevation to delete; failure is logged
+    by the caller, never fatal — the installer also does this.
+    """
+    if not IS_WINDOWS:
+        return True
+    run = runner or (lambda cmd: subprocess.run(
+        cmd, capture_output=True, text=True, timeout=20,
+        creationflags=0x08000000))
+    try:
+        query = run(["sc.exe", "query", LEGACY_SERVICE_NAME])
+        if getattr(query, "returncode", 1) != 0:
+            return True  # not installed: nothing to clean
+        run(["sc.exe", "stop", LEGACY_SERVICE_NAME])
+        deleted = run(["sc.exe", "delete", LEGACY_SERVICE_NAME])
+        gone = getattr(deleted, "returncode", 1) == 0
+        log_event("legacy_service_removed" if gone
+                  else "legacy_service_remove_failed",
+                  f"{LEGACY_SERVICE_NAME} stop+delete "
+                  f"(pre-release test service cleanup)")
+        return gone
+    except Exception as exc:
+        log_event("legacy_service_remove_failed", str(exc)[:200])
         return False
 
 
@@ -931,7 +973,7 @@ def _launch_elevated_helper(mode: str) -> tuple[bool, str]:
                         ("hProcess", wintypes.HANDLE)]
 
         # Pin owner data dir: elevated helper may run under a
-        # different admin profile (0.3.1 service binPath).
+        # different admin profile.
         cmd = _self_command(mode, with_data_dir=True)
         info = SHELLEXECUTEINFOW()
         info.cbSize = ctypes.sizeof(info)
@@ -1096,6 +1138,7 @@ def ensure_remote_helper() -> int:
     back before the installer finishes — task first, immediate
     fallback spawn if the task does not produce a socket. This
     is the exact moment the 0.2.1 update stranded the phone."""
+    remove_legacy_service()  # installer is elevated: cleanup
     state = read_state()
     port = int(state.get("port") or 8765)
     if state and not state.get("desired_on"):
@@ -1106,20 +1149,7 @@ def ensure_remote_helper() -> int:
         # Wrong-profile helper: cannot read desired_on. Running
         # the existing task is safe — its watchdog exits at once
         # if the owner turned Mobile Control OFF.
-        # Service first (0.3.1): its supervisor reads desired_on
-        # from the pinned owner data dir and only spawns the
-        # SYSTEM agent when ON — safe even with no local state.
-        svc = service_status()
-        if svc.get("exists"):
-            start_service()
-            ok, detail = wait_for_listening(port, 12,
-                                            require_elevated=True)
-            log_event("ensure_remote_result",
-                      "installer (no owner state): service "
-                      f"listening={ok} system={detail.get('system')} "
-                      f"{detail}")
-            if ok:
-                return 0
+        remove_legacy_service()
         if task_exists():
             refresh_elevated_task_path()
             run_elevated_task()
@@ -1231,8 +1261,7 @@ def verify_listening(port: int,
     never pass as Administrator mode ON (0.2.3: clear screen,
     toast said foreground app is Administrator, touch dead)."""
     detail: dict = {"port": int(port), "listening": False,
-                    "elevated": False, "system": False,
-                    "service_mode": False,
+                    "elevated": False,
                     "require_elevated": bool(require_elevated)}
     try:
         with socket.create_connection(("127.0.0.1", int(port)),
@@ -1261,13 +1290,7 @@ def verify_listening(port: int,
         detail["error"] = ("identity answers but control status does "
                            "not (zombie/foreign process on the port)")
         return False, detail
-    detail["system"] = bool(status.get("system"))
-    # SYSTEM token TokenElevation can read 0; system >= elevated.
-    detail["elevated"] = bool(status.get("elevated")
-                              or detail["system"])
-    detail["service_mode"] = bool(status.get("service_mode"))
-    detail["can_secure_desktop"] = bool(
-        status.get("can_secure_desktop"))
+    detail["elevated"] = bool(status.get("elevated"))
     detail["pid"] = status.get("pid")
     if identity.get("version") != __version__:
         detail["error"] = (f"old server v{identity.get('version')} "
@@ -1388,70 +1411,6 @@ def _try_elevated_route(port: int, prompt: bool,
     return False, detail, mode
 
 
-def _try_service_route(port: int, prompt: bool,
-                       wait_s: float) -> tuple[bool, dict, str]:
-    """SYSTEM service route (0.3.1, AnyDesk model).
-
-    Install/refresh the service if needed (one UAC via helper,
-    or directly when already elevated / installer), start it,
-    and verify the LIVE server reports system=true — only then
-    can the phone see/click the UAC secure desktop. Returns
-    (ok, detail, mode); mode: service | declined | unavailable.
-    On failure the service is stopped again so its supervisor
-    cannot fight the fallback watchdog for the port."""
-    if not IS_WINDOWS:
-        return False, {"error": "not Windows"}, "unavailable"
-    status = service_status()
-    needs_install = (not status.get("exists")
-                     or not status.get("data_dir_current"))
-    if needs_install:
-        if is_elevated():
-            ok, detail = install_service(start=True)
-            if not ok:
-                return False, {"error": f"service install: {detail}"}, \
-                    "unavailable"
-        elif prompt:
-            launched, detail = _launch_elevated_helper(
-                "--install-remote-service")
-            if not launched:
-                if detail == "declined":
-                    write_state(service_declined_at=int(time.time()))
-                    log_event(
-                        "service_declined",
-                        "user declined the one-time service "
-                        "install prompt; falling back to "
-                        "Administrator task mode (UAC screen "
-                        "will need a PC approve)")
-                    return False, {"error": "declined"}, "declined"
-                return False, {"error": f"service helper: {detail}"}, \
-                    "unavailable"
-        else:
-            log_event("service_skipped",
-                      "no current service and autostart must not "
-                      "prompt; using Administrator task fallback")
-            return False, {"error": "service not installed"}, \
-                "unavailable"
-    ok, detail = start_service()
-    if not ok:
-        return False, {"error": f"service start: {detail}"}, \
-            "unavailable"
-    ok, vdetail = wait_for_listening(port, wait_s,
-                                     require_elevated=True)
-    if ok and vdetail.get("system"):
-        log_event("service_agent_verified",
-                  "SYSTEM service agent listening "
-                  f"(pid {vdetail.get('pid')}); UAC secure "
-                  "desktop capturable/clickable from phone")
-        return True, vdetail, "service"
-    log_event("service_route_failed",
-              f"service running but no SYSTEM agent listening "
-              f"after {wait_s:.0f}s ({vdetail.get('error')}, "
-              f"system={vdetail.get('system')}); stopping "
-              "service and falling back to task mode")
-    stop_service()
-    return False, vdetail, "unavailable"
-
-
 def ensure_remote_running(port: int, prompt: bool = True,
                           elevated_wait_s: float = 8.0,
                           fallback_wait_s: float = 10.0,
@@ -1478,42 +1437,12 @@ def ensure_remote_running(port: int, prompt: bool = True,
     if require_elevated is None:
         require_elevated = IS_WINDOWS
     ok, detail = verify_listening(port)
-    service_tried = False
-    service_mode = ""
     was_listening_non_elevated = bool(
         ok and require_elevated and not detail.get("elevated"))
     if ok:
         _record_elevation(detail.get("elevated"),
                           "already listening check")
-        if detail.get("system"):
-            return True, ("already listening (SYSTEM service "
-                          "agent, UAC screen on phone)")
-        if detail.get("elevated") and IS_WINDOWS and require_elevated:
-            # Elevated task mode works except the UAC prompt
-            # itself. Upgrade to the SYSTEM service agent so
-            # installs complete from the phone (user: AnyDesk
-            # does it). Failure keeps the elevated server.
-            service_tried = True
-            ok_s, detail_s, mode_s = _try_service_route(
-                port, prompt, max(elevated_wait_s, 12.0))
-            service_mode = mode_s
-            if ok_s:
-                _record_elevation(True, "service agent verified")
-                return True, "SYSTEM service agent (verified)"
-            log_event("service_upgrade_failed",
-                      f"keeping Administrator task mode "
-                      f"(mode={mode_s}, {detail_s.get('error')}); "
-                      "UAC screen will need a PC approve")
-            # Service supervisor stopped on failure; the
-            # elevated server may have been taken over/killed
-            # during the attempt — re-verify before claiming it.
-            ok2, detail2 = verify_listening(
-                port, require_elevated=True)
-            if ok2:
-                return True, ("already listening (elevated, "
-                              "service unavailable)")
-            ok, detail = ok2, detail2
-        elif detail.get("elevated") or not require_elevated:
+        if detail.get("elevated") or not require_elevated:
             return True, (f"already listening "
                           f"(elevated={detail.get('elevated')})")
         log_event("elevation_upgrade_needed",
@@ -1530,23 +1459,8 @@ def ensure_remote_running(port: int, prompt: bool = True,
                       "and starting the current version")
         _clear_port_holder(port, detail)
     if IS_WINDOWS and require_elevated:
-        mode = service_mode
-        if not service_tried:
-            ok, detail, mode = _try_service_route(
-                port, prompt, max(elevated_wait_s, 12.0))
-            if ok:
-                _record_elevation(True, "service agent verified")
-                return True, "SYSTEM service agent (verified system=true)"
-            log_event("service_unavailable",
-                      f"SYSTEM service route unavailable (mode={mode}, "
-                      f"{detail.get('error')}); trying Administrator "
-                      "task mode — UAC screen will need a PC approve")
-            if detail.get("tcp") and not detail.get("listening"):
-                _clear_port_holder(port, detail)
-        # One UAC prompt total: if the service prompt was
-        # declined, do not immediately prompt again for the task.
         ok, detail, mode = _try_elevated_route(
-            port, prompt and mode != "declined", elevated_wait_s)
+            port, prompt, elevated_wait_s)
         if ok:
             _record_elevation(True, "elevated task verified")
             return True, "elevated task (verified elevated=true)"
@@ -1651,7 +1565,7 @@ def watchdog_decision(status: dict | None, pid_is_alive: bool,
     # impossible by Windows design until the user approves on the
     # PC — restarting the server cannot help and only churns.
     capture0 = (status or {}).get("capture") or {}
-    if not (status or {}).get("system") and (
+    if (
             capture0.get("state") == "secure_desktop"
             or capture0.get("secure_desktop")
             or (capture0.get("installer") or "").lower() == "consent.exe"):
@@ -1716,14 +1630,6 @@ def _normal_priority() -> None:
         pass
 
 
-def _server_is_system() -> bool:
-    try:
-        from .remote_server import self_is_system
-        return self_is_system()
-    except Exception:
-        return False
-
-
 def run_server() -> int:
     _normal_priority()
     settings = load_settings()
@@ -1747,14 +1653,11 @@ def run_server() -> int:
                 port=port, version=__version__,
                 server_version=__version__, lan_ip=lan_ip(),
                 hostname=_socket.gethostname(), pc_id=pc_id(),
-                server_elevated=is_elevated(),
-                server_system=_server_is_system(),
-                service_mode=_server_is_system())
+                server_elevated=is_elevated())
     _record_elevation(is_elevated(), "server started")
     log_event("server_started",
               f"background process pid {os.getpid()} port {port} "
-              f"v{__version__} elevated={is_elevated()} "
-              f"system={_server_is_system()}")
+              f"v{__version__} elevated={is_elevated()}")
     try:
         last_ip = server.lan_ip_current
         last_beat = 0.0
@@ -2013,22 +1916,11 @@ class RemoteController:
         data = control_status(self.port)
         return bool(data and data.get("elevated"))
 
-    @property
-    def system(self) -> bool:
-        """SYSTEM service agent live (UAC screen on phone)."""
-        data = control_status(self.port)
-        return bool(data and data.get("system"))
-
-    def service_status(self) -> dict:
-        return service_status()
-
     def elevation_status(self) -> dict:
-        """{running, elevated, system, expected} live server."""
+        """{running, elevated, expected} from the live server."""
         ok, detail = verify_listening(self.port)
         return {"running": ok,
                 "elevated": bool(ok and detail.get("elevated")),
-                "system": bool(ok and detail.get("system")),
-                "service_mode": bool(ok and detail.get("service_mode")),
                 "expected": IS_WINDOWS,
                 "detail": detail}
 
@@ -2051,8 +1943,7 @@ class RemoteController:
             self.port, prompt=prompt_elevated,
             require_elevated=IS_WINDOWS)
         # Claim Administrator mode only from the live server.
-        self.elevated_mode = ("service" if self.system else
-                              "elevated" if self.elevated
+        self.elevated_mode = ("elevated" if self.elevated
                               else "fallback")
         if ok:
             log_event("mobile_control_on",
@@ -2072,10 +1963,8 @@ class RemoteController:
             f"(see Connection log / {data_dir() / 'background.log'})")
 
     def stop(self) -> None:
-        # desired_on=False is the master switch: the SYSTEM
-        # service supervisor stops its agent within a second and
-        # idles (service stays installed, AnyDesk-style, so the
-        # next Turn On needs no prompt). Uninstall removes it.
+        # desired_on=False is the master switch: server and
+        # watchdog exit within a second.
         write_state(desired_on=False)
         set_login_autostart(False)
         control_request(self.port, "POST", "/api/control/stop", {})

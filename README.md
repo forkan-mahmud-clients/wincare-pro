@@ -52,15 +52,27 @@ downloads and uses all features free.
   copy buttons; the phone accepts the full address pasted whole, with or
   without http:// and trailing slash.
   Installing an app on the PC no longer freezes the phone picture.
-  Service mode (0.3.1, the AnyDesk/TeamViewer model): a LocalSystem
-  Windows service keeps the remote agent running in the console
-  session as SYSTEM, so even the Windows permission (UAC) secure
-  desktop is captured and clickable from the phone — install apps
-  fully from mobile, Yes/Next/Finish included. The service only
-  runs the agent while Mobile Control is ON (desired_on), pairing
-  is unchanged, uninstall removes the service, and if service
-  install is declined it falls back to Administrator task mode
-  (UAC prompt then needs a PC approve). While an install/antivirus
+  Double-tap + Close app (0.3.2): in full screen (direct and
+  trackpad) a second tap within 400 ms near the first is sent as
+  one server-side double-click, so desktop/folder icons open apps
+  like a real mouse double-click; the first tap is still an
+  immediate single click. The side strip's orange "⏻ Close"
+  button sends Alt+F4 to close the PC's front app (never
+  auto-retried, distinct from the red ✕ fullscreen-exit).
+  Install app (0.3.1): the phone's 📦 Install app button lists
+  recent installers (.exe/.msi) in the PC's Downloads, Desktop and
+  Downloads/WinCare Received folders; pick one, confirm, and the
+  PC server launches it. In Administrator mode the server is
+  elevated, so the installer opens with permission already
+  granted — no Windows approve (UAC) screen appears at all — and
+  Next/Finish are tapped from the phone: a full install from
+  mobile. The UAC secure desktop itself is never captured or
+  clicked (no SYSTEM service, by design); double-clicking an
+  installer in Explorer can still show the approve screen on the
+  PC, and without Administrator mode the phone warns in Bengali
+  that the approve screen will appear on the PC. Only paired
+  phones, only those three folders, only .exe/.msi, confirm
+  required, every launch in the connection log. While an install/antivirus
   scan saturates the
   PC the stream slows to ~2 fps with a "PC busy/installing" notice
   instead of disconnecting; and if an update closes WinCare, it
@@ -82,9 +94,7 @@ downloads and uses all features free.
   the phone works. One Windows prompt at install/first enable,
   never per use. If registration is declined, Mobile Control
   falls back to non-elevated with a clear notice (touch then
-  cannot enter Administrator windows). Superseded for the UAC
-  prompt itself by Service mode (0.3.1) above; the task remains
-  the fallback when the service is unavailable.
+  cannot enter Administrator windows).
   Guaranteed listening + discovery (0.2.2): Turn On and the
   installer verify a real listening socket locally before showing
   ON/IP/pairing code, falling back immediately (task -> watchdog
