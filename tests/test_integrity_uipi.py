@@ -191,10 +191,10 @@ class ForegroundInfoTests(unittest.TestCase):
 
     def test_version_025(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.3")
+        self.assertEqual(__version__, "0.3.4")
         build = (ROOT / "android/build.sh").read_text(encoding="utf-8")
-        self.assertIn('VERSION_NAME="0.3.3"', build)
-        self.assertIn("VERSION_CODE=25", build)
+        self.assertIn('VERSION_NAME="0.3.4"', build)
+        self.assertIn("VERSION_CODE=26", build)
         kt = (ROOT / "android/app/src/main/java/com/dgrowth/"
               "wincarepro/MainActivity.kt").read_text(encoding="utf-8")
         # Administrator toast gated on the real reason.

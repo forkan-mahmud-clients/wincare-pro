@@ -1,4 +1,4 @@
-"""0.3.3: drag-scroll must scroll at the finger, not the parked cursor.
+"""0.3.4: drag-scroll must scroll at the finger, not the parked cursor.
 
 User (2026-12-24): "আগে হাত দিয়ে মোবাইলে স্ক্রল করতে পারতাম এখন
 সেটা নাই" — one-finger drag scroll stopped working. Root cause:
@@ -19,12 +19,12 @@ SERVER = (ROOT / "src/pccleaner/remote_server.py").read_text(
 class ScrollAtPointTest(unittest.TestCase):
     def test_version_033(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.3")
+        self.assertEqual(__version__, "0.3.4")
         build = (ROOT / "android/build.sh").read_text(encoding="utf-8")
-        self.assertIn('VERSION_NAME="0.3.3"', build)
-        self.assertIn("VERSION_CODE=25", build)
-        self.assertIn('APP_VERSION = "0.3.3"', MAIN)
-        self.assertIn('#define AppVersion "0.3.3"',
+        self.assertIn('VERSION_NAME="0.3.4"', build)
+        self.assertIn("VERSION_CODE=26", build)
+        self.assertIn('APP_VERSION = "0.3.4"', MAIN)
+        self.assertIn('#define AppVersion "0.3.4"',
                       (ROOT / "installer/WinCarePro.iss").read_text(
                           encoding="utf-8"))
 

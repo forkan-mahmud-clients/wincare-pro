@@ -19,12 +19,12 @@ SERVER = (ROOT / "src/pccleaner/remote_server.py").read_text(
 class DoubleTapCloseTest(unittest.TestCase):
     def test_version_032(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.3")
+        self.assertEqual(__version__, "0.3.4")
         build = (ROOT / "android/build.sh").read_text(encoding="utf-8")
-        self.assertIn('VERSION_NAME="0.3.3"', build)
-        self.assertIn("VERSION_CODE=25", build)
-        self.assertIn('APP_VERSION = "0.3.3"', MAIN)
-        self.assertIn('#define AppVersion "0.3.3"',
+        self.assertIn('VERSION_NAME="0.3.4"', build)
+        self.assertIn("VERSION_CODE=26", build)
+        self.assertIn('APP_VERSION = "0.3.4"', MAIN)
+        self.assertIn('#define AppVersion "0.3.4"',
                       (ROOT / "installer/WinCarePro.iss").read_text(
                           encoding="utf-8"))
 

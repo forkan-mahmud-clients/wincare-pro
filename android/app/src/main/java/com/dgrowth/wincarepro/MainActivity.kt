@@ -88,7 +88,7 @@ class MainActivity : Activity() {
         private val RED = Color.parseColor("#DC2626")
         private val MUTED = Color.parseColor("#B9C7E8")
         private const val PREFS = "wincare"
-        const val APP_VERSION = "0.3.3"
+        const val APP_VERSION = "0.3.4"
     }
 
     private lateinit var prefs: SharedPreferences
@@ -444,7 +444,7 @@ class MainActivity : Activity() {
         }
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.3.3 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.3.4 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -903,11 +903,17 @@ class MainActivity : Activity() {
                     }
                     code !in 200..299 -> {
                         val err = try { JSONObject(resp).optString("error") } catch (e: Exception) { "" }
-                        toast((label ?: "Command") + " failed ($code)" + if (err.isNotEmpty()) ": $err" else "")
+                        // 0.3.4: a lost click must never be silent.
+                        if (label == "Click") toast(
+                            "👆 Click পৌঁছায়নি — আবার tap করুন ($code" +
+                                (if (err.isNotEmpty()) ": $err" else "") + ")", true)
+                        else toast((label ?: "Command") + " failed ($code)" + if (err.isNotEmpty()) ": $err" else "")
                     }
                 }
             } catch (e: Exception) {
-                toast("PC unreachable: ${e.message ?: "network error"}")
+                if (label == "Click") toast(
+                    "👆 Click পৌঁছায়নি — PC-র সঙ্গে connection নেই, আবার tap করুন", true)
+                else toast("PC unreachable: ${e.message ?: "network error"}")
             }
         }
     }
@@ -1063,7 +1069,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.3.3 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.3.4 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -1482,6 +1488,12 @@ class MainActivity : Activity() {
         var lastTapAt = 0L; var lastTapX = 0f; var lastTapY = 0f
         var lastTapTrackpad = false
         val slop = dp(12).toFloat()
+        // 0.3.4: a natural tap drifts well past 12dp on a real finger;
+        // with tap slop = scroll threshold, that drift became a scroll
+        // and the click/select was lost. Tap tolerance is 24dp and
+        // drag-scroll starts only past the SAME 24dp, so small movement
+        // neither scrolls nor loses the click. Trackpad/pan keep 12dp.
+        val tapSlop = dp(24).toFloat()
         val doubleTapSlop = dp(48).toFloat()
 
         fun fracXY(px: Float, py: Float): Pair<Double, Double>? {
@@ -1528,7 +1540,7 @@ class MainActivity : Activity() {
                         if (pressed && startedAt == downAt && !dragging && !panning &&
                                 !cursorDragging && !multiTouch && !longFired &&
                                 FullscreenMath.shouldLongPress(
-                                    System.currentTimeMillis() - downAt, maxMoved, slop)) {
+                                    System.currentTimeMillis() - downAt, maxMoved, tapSlop)) {
                             longFired = true
                             lastTapAt = 0L
                             if (fullscreen) fsOverlay?.showRipple(downX, downY, RED)
@@ -1590,7 +1602,7 @@ class MainActivity : Activity() {
                         val dx = e.x - downX; val dy = e.y - downY
                         val moved = sqrt(dx * dx + dy * dy)
                         if (moved > maxMoved) maxMoved = moved
-                        if (maxMoved > slop) cancelLong()
+                        if (maxMoved > tapSlop) cancelLong()
                         if (fullscreen && fsTrackpad) {
                             // Trackpad: drag moves the PC cursor, tap clicks there.
                             if (!cursorDragging && moved > slop) { cursorDragging = true; lastTapAt = 0L }
@@ -1622,7 +1634,7 @@ class MainActivity : Activity() {
                             // Direct mode: one-finger drag scrolls the PC
                             // content naturally, like a phone — the page
                             // follows the finger. No click, no right-click.
-                            if (!scrolling && moved > slop) {
+                            if (!scrolling && moved > tapSlop) {
                                 scrolling = true
                                 lastTapAt = 0L
                                 scrollAccum = 0f; lastMoveAt = System.currentTimeMillis()
@@ -1686,7 +1698,7 @@ class MainActivity : Activity() {
                         }
                         e.actionMasked == MotionEvent.ACTION_UP && !longFired && !multiTouch &&
                                 !panning && !cursorDragging && !scrolling &&
-                                FullscreenMath.isTap(held, maxMoved, slop) -> {
+                                FullscreenMath.isTap(held, maxMoved, tapSlop) -> {
                             if (!fullscreen) {
                                 openFullscreen()
                             } else if (fsTrackpad) {
@@ -2579,7 +2591,7 @@ class MainActivity : Activity() {
         // Copyable text is never empty: before/without a fetch it
         // already holds a header (+ the error), so the buttons
         // below always have something real to copy/share.
-        var logText = "WinCare Pro 0.3.3 connection log — $host:$port" +
+        var logText = "WinCare Pro 0.3.4 connection log — $host:$port" +
             if (pcHostname.isNotEmpty()) " ($pcHostname)" else ""
         var loading = false
 
@@ -2620,7 +2632,7 @@ class MainActivity : Activity() {
                 loading = true
                 status.text = "⏳ Log লোড হচ্ছে…"
                 ioExec.execute {
-                    val headerLine = "WinCare Pro 0.3.3 connection log — $host:$port" +
+                    val headerLine = "WinCare Pro 0.3.4 connection log — $host:$port" +
                         if (pcHostname.isNotEmpty()) " ($pcHostname)" else ""
                     var statusMsg: String
                     var bodyText: String
@@ -2636,7 +2648,7 @@ class MainActivity : Activity() {
                             }
                             if (lines.isEmpty()) {
                                 statusMsg = "⚠ PC সাড়া দিয়েছে, কিন্তু log খালি। " +
-                                    "PC-তে WinCare 0.3.3 চালু করে আবার Refresh চাপুন।"
+                                    "PC-তে WinCare 0.3.4 চালু করে আবার Refresh চাপুন।"
                                 bodyText = headerLine + "\n(Log খালি — PC থেকে কোনো ঘটনা আসেনি।)"
                             } else {
                                 // API is newest-first; read oldest-first.
@@ -3163,7 +3175,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.3.3", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.3.4", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -3265,7 +3277,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.3.3 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.3.4 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }

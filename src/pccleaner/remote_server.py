@@ -791,8 +791,13 @@ class InputInjector:
         down, up = (0x0002, 0x0004) if button == "left" else (0x0008, 0x0010)
         for _ in range(2 if double else 1):
             self._mouse(down)
+            # 0.3.4: down/up with no gap can be missed by some apps
+            # (select never registers). 60ms hold, then 70ms between
+            # the two clicks of a double — down-to-down ~130ms, well
+            # inside Windows' 500ms double-click window.
+            time.sleep(0.06)
             self._mouse(up)
-            time.sleep(0.05)
+            time.sleep(0.07)
 
     def mouse_button(self, action, button="left"):
         if not self.available:

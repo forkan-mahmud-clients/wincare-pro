@@ -126,6 +126,13 @@ fun main() {
     check(FullscreenMath.shouldLongPress(600, 5f, 36f)) { "still hold = right-click" }; passed++
     check(!FullscreenMath.shouldLongPress(599, 5f, 36f)) { "599ms no right-click" }; passed++
     check(!FullscreenMath.shouldLongPress(900, 80f, 36f)) { "drift cancels right-click" }; passed++
+    // 0.3.4 one-tap: tapSlop dp(24) = 72px at density 3. Normal finger
+    // drift (20dp=60px) still selects; a real drag (30dp=90px) does not.
+    val tapSlop = 72f
+    check(FullscreenMath.isTap(150, 60f, tapSlop)) { "drift 20dp still a tap" }; passed++
+    check(FullscreenMath.isTap(150, 72f, tapSlop)) { "drift at slop still a tap" }; passed++
+    check(!FullscreenMath.isTap(150, 90f, tapSlop)) { "drag 30dp not a tap" }; passed++
+    check(FullscreenMath.shouldLongPress(650, 60f, tapSlop)) { "hold with drift right-clicks" }; passed++
 
     // Trackpad: 192px finger move at 1x on 1920px-wide image, gain 1.6
     // -> +0.16 fraction; clamped at edges; slower (finer) when zoomed.
