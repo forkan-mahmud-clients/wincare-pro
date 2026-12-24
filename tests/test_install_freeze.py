@@ -85,6 +85,15 @@ class InstallFreezeTests(unittest.TestCase):
             return b"\xff\xd8x", width, 900, b"\x01" * 10
 
         broker = self.rs.FrameBroker(capture_fn=capture)
+        # Deterministic: the broker force re-encodes at least 1x/s
+        # (cursor), so on a slow CI runner the 0.4 s sleep + 0.6 s
+        # wait can cross that boundary and changed=True is then
+        # correct product behaviour. Push the force-encode horizon
+        # out so this test measures only the unchanged/304 path.
+        old_force = self.rs.STREAM_FORCE_ENCODE_AFTER
+        self.rs.STREAM_FORCE_ENCODE_AFTER = 3600.0
+        self.addCleanup(
+            setattr, self.rs, "STREAM_FORCE_ENCODE_AFTER", old_force)
         broker.start()
         try:
             frame = broker.request(since=0, wait_s=2)
