@@ -18,14 +18,14 @@ SERVER = (ROOT / "src/pccleaner/remote_server.py").read_text(
 
 
 class OneTapClickTest(unittest.TestCase):
-    def test_version_034(self):
+    def test_version_035(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.4")
+        self.assertEqual(__version__, "0.3.5")
         build = (ROOT / "android/build.sh").read_text(encoding="utf-8")
-        self.assertIn('VERSION_NAME="0.3.4"', build)
-        self.assertIn("VERSION_CODE=26", build)
-        self.assertIn('APP_VERSION = "0.3.4"', MAIN)
-        self.assertIn('#define AppVersion "0.3.4"',
+        self.assertIn('VERSION_NAME="0.3.5"', build)
+        self.assertIn("VERSION_CODE=27", build)
+        self.assertIn('APP_VERSION = "0.3.5"', MAIN)
+        self.assertIn('#define AppVersion "0.3.5"',
                       (ROOT / "installer/WinCarePro.iss").read_text(
                           encoding="utf-8"))
 
@@ -50,11 +50,11 @@ class OneTapClickTest(unittest.TestCase):
         self.assertIn('if (label == "Click")', MAIN)
 
     def test_server_click_holds_down(self):
-        body = SERVER.split("def click(self", 1)[1][:900]
-        self.assertLess(body.index("self._mouse(down)"),
+        body = SERVER.split("def click(self", 1)[1][:2600]
+        self.assertLess(body.index("_mouse_input(down"),
                         body.index("time.sleep(0.06)"))
         self.assertLess(body.index("time.sleep(0.06)"),
-                        body.index("self._mouse(up)"))
+                        body.index("_mouse_input(up"))
 
     def test_server_click_timing_real(self):
         # Behavioural: down -> >=50ms -> up; double = two such clicks
@@ -63,10 +63,16 @@ class OneTapClickTest(unittest.TestCase):
         inj = InputInjector.__new__(InputInjector)
         inj.available = True
         inj._check_blocked = lambda: None
-        inj.move_to = lambda fx, fy: None
+        inj._move_abs_verified = lambda fx, fy, kind="move": (1, 2, 3, 4)
+        inj._log_input = lambda *a, **k: None
         events = []
-        inj._mouse = lambda flag, delta=0: events.append(
-            (flag, time.monotonic()))
+        inj._mouse_input = lambda flag, data=0, dx=0, dy=0: flag
+        def fake_batch(inputs):
+            for f in inputs:
+                if f in (0x0002, 0x0004, 0x0008, 0x0010):
+                    events.append((f, time.monotonic()))
+            return len(inputs)
+        inj._send_batch = fake_batch
         inj.click(0.5, 0.5)
         self.assertEqual([f for f, _ in events], [0x0002, 0x0004])
         self.assertGreaterEqual(events[1][1] - events[0][1], 0.05)

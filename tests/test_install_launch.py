@@ -344,10 +344,10 @@ class NoServiceGuardTests(unittest.TestCase):
 
     def test_version_still_031_code23(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.4")
+        self.assertEqual(__version__, "0.3.5")
         build = self.read("android/build.sh")
-        self.assertIn('VERSION_NAME="0.3.4"', build)
-        self.assertIn("VERSION_CODE=26", build)
+        self.assertIn('VERSION_NAME="0.3.5"', build)
+        self.assertIn("VERSION_CODE=27", build)
 
 
 if __name__ == "__main__":

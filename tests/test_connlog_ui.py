@@ -55,7 +55,7 @@ class AndroidLogUiTests(unittest.TestCase):
         self.assertIn("log খালি", fn)            # empty shown
         self.assertIn("PC পাওয়া যাচ্ছে না", fn)  # unreachable shown
         # Copyable text is seeded before the fetch, never empty.
-        self.assertIn('var logText = "WinCare Pro 0.3.4 connection log',
+        self.assertIn('var logText = "WinCare Pro 0.3.5 connection log',
                       fn)
 
     def test_entry_button_is_big(self):
@@ -65,10 +65,10 @@ class AndroidLogUiTests(unittest.TestCase):
 
     def test_version_029_vc21(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.4")
+        self.assertEqual(__version__, "0.3.5")
         build = (ROOT / "android/build.sh").read_text(encoding="utf-8")
-        self.assertIn('VERSION_NAME="0.3.4"', build)
-        self.assertIn("VERSION_CODE=26", build)
+        self.assertIn('VERSION_NAME="0.3.5"', build)
+        self.assertIn("VERSION_CODE=27", build)
 
 
 class PcLogCopyTests(unittest.TestCase):

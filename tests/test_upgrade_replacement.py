@@ -25,13 +25,13 @@ def read(rel):
 
 class VersionTests(unittest.TestCase):
     def test_version_030_vc23(self):
-        self.assertEqual(__version__, "0.3.4")
+        self.assertEqual(__version__, "0.3.5")
         build = read("android/build.sh")
-        self.assertIn('VERSION_NAME="0.3.4"', build)
-        self.assertIn("VERSION_CODE=26", build)
-        self.assertIn('#define AppVersion "0.3.4"',
+        self.assertIn('VERSION_NAME="0.3.5"', build)
+        self.assertIn("VERSION_CODE=27", build)
+        self.assertIn('#define AppVersion "0.3.5"',
                       read("installer/WinCarePro.iss"))
-        self.assertIn('APP_VERSION = "0.3.4"',
+        self.assertIn('APP_VERSION = "0.3.5"',
                       read("android/app/src/main/java/com/dgrowth/"
                            "wincarepro/MainActivity.kt"))
 

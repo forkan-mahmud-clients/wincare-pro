@@ -359,6 +359,46 @@ def secure_desktop_active(desktop: str | None = None) -> bool:
     return desktop is not None and desktop.lower() != "default"
 
 
+# MOUSEEVENTF flags for absolute injection (0.3.5).
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_ABSOLUTE = 0x8000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_WHEEL = 0x0800
+# GetSystemMetrics indexes: primary size + virtual-desktop rect.
+SM_CXSCREEN, SM_CYSCREEN = 0, 1
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
+SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 78, 79
+
+
+def absolute_coord(frac: float, primary_size: int, virtual_origin: int,
+                   virtual_size: int) -> int:
+    """Primary-screen fraction -> SendInput absolute coordinate 0..65535.
+
+    The capture is the primary screen, so a phone fraction names a
+    primary pixel; MOUSEEVENTF_ABSOLUTE|VIRTUALDESK normalises over
+    the whole virtual desktop (all monitors, origin may be negative
+    when a monitor sits left of/above the primary). Mapping through
+    the virtual rect keeps the click on the tapped primary pixel on
+    multi-monitor PCs, and the normalised form is immune to the DPI
+    virtualisation that made GetSystemMetrics-based SetCursorPos
+    land scaled-down (125%/150% display scaling) while the capture
+    stayed physical — tap ripple on the menu, click elsewhere.
+    """
+    frac = max(0.0, min(1.0, float(frac)))
+    if primary_size <= 1 or virtual_size <= 1:
+        return int(round(frac * 65535))
+    px = frac * (primary_size - 1)
+    norm = (px - virtual_origin) / (virtual_size - 1)
+    return int(round(max(0.0, min(1.0, norm)) * 65535))
+
+
+def fraction_to_pixel(frac: float, primary_size: int) -> int:
+    """Primary-screen fraction -> primary pixel (cursor verify)."""
+    frac = max(0.0, min(1.0, float(frac)))
+    return int(round(frac * max(0, primary_size - 1)))
+
+
+
 class InputInjector:
     """Mouse/keyboard injection via SendInput on Windows; no-op elsewhere.
 
@@ -382,6 +422,7 @@ class InputInjector:
         self._self_elevated: bool | None = None
         self._self_token: dict | None = None
         self._last_integrity_sig = ""
+        self._last_scroll_log_at = 0.0
         if IS_WINDOWS:
             import ctypes
             from ctypes import wintypes
@@ -699,6 +740,41 @@ class InputInjector:
         self.last_win_error = self._ctypes.get_last_error()
         return bool(sent)
 
+    def _send_batch(self, inputs) -> int:
+        """SendInput an array of INPUTs; returns how many landed.
+
+        0.3.5: move+down / move+up / move+wheel go as ONE batch with
+        absolute coordinates, so the button can never fire at a stale
+        cursor position if a separate SetCursorPos was refused or
+        DPI-scaled. Partial count = failure the caller must surface.
+        """
+        if not inputs:
+            return 0
+        self._attach_input_desktop()
+        arr = (self._INPUT * len(inputs))(*inputs)
+        self._ctypes.set_last_error(0)
+        sent = self._user32.SendInput(len(inputs), arr,
+                                      self._ctypes.sizeof(self._INPUT))
+        self.last_win_error = self._ctypes.get_last_error()
+        return int(sent)
+
+    def _mouse_input(self, flags, data=0, dx=0, dy=0):
+        inp = self._INPUT(type=0)
+        inp.mi = self._MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, 0)
+        return inp
+
+    def _log_input(self, kind, fx, fy, px, py, result, extra=""):
+        """Connlog every click, scroll rate-limited to 1/s (0.3.5):
+        coordinates + result, so the next report is evidence."""
+        if kind == "scroll":
+            now = time.monotonic()
+            if now - getattr(self, "_last_scroll_log_at", 0.0) < 1.0:
+                return
+            self._last_scroll_log_at = now
+        log_event(f"input_{kind}",
+                  f"frac=({fx:.3f},{fy:.3f}) px=({px},{py}) "
+                  f"result={result} {extra}".strip()[:300])
+
     def _fail(self, what: str):
         info = self.foreground_info()
         err = getattr(self, "last_win_error", 0)
@@ -745,59 +821,148 @@ class InputInjector:
     def screen_size(self):
         return self._user32.GetSystemMetrics(0), self._user32.GetSystemMetrics(1)
 
+    def virtual_rect(self):
+        """(x, y, w, h) of the whole virtual desktop; falls back to
+        the primary screen when metrics are unavailable/degenerate."""
+        g = self._user32.GetSystemMetrics
+        vx, vy = g(SM_XVIRTUALSCREEN), g(SM_YVIRTUALSCREEN)
+        vw, vh = g(SM_CXVIRTUALSCREEN), g(SM_CYVIRTUALSCREEN)
+        if vw <= 1 or vh <= 1:
+            w, h = self.screen_size()
+            return 0, 0, w, h
+        return vx, vy, vw, vh
+
+    def _abs_xy(self, fx, fy):
+        """(abs_dx, abs_dy, px, py): SendInput absolute coords plus
+        the expected primary pixel for cursor verification."""
+        w, h = self.screen_size()
+        vx, vy, vw, vh = self.virtual_rect()
+        return (absolute_coord(fx, w, vx, vw),
+                absolute_coord(fy, h, vy, vh),
+                fraction_to_pixel(fx, w), fraction_to_pixel(fy, h))
+
+    def _cursor_near(self, px, py) -> bool:
+        pos = self.cursor_pos()
+        if pos is None:
+            return False
+        w, h = self.screen_size()
+        tol_x = max(4, int(w * 0.01))
+        tol_y = max(4, int(h * 0.01))
+        return abs(pos[0] - px) <= tol_x and abs(pos[1] - py) <= tol_y
+
+    def _move_abs_verified(self, fx, fy, kind="move"):
+        """Absolute-move the cursor to (fx, fy) and PROVE it landed.
+
+        0.3.5 root-cause fix: before, click = SetCursorPos (result
+        checked) then SendInput down/up at wherever the cursor was,
+        with a mouse_event fallback whose result is unknowable — so
+        a DPI-scaled/refused move or a dropped SendInput answered
+        ok to the phone and nothing happened on the PC (tap ripple,
+        menu never opens, no toast). Now: absolute SendInput move,
+        GetCursorPos verify, one SetCursorPos retry, and a raised
+        InputBlocked (phone toast + connlog) if still not there.
+        Returns (abs_dx, abs_dy, px, py)."""
+        adx, ady, px, py = self._abs_xy(fx, fy)
+        move_flags = (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+                      | MOUSEEVENTF_VIRTUALDESK)
+        sent = self._send_batch(
+            [self._mouse_input(move_flags, 0, adx, ady)])
+        if sent == 1 and self._cursor_near(px, py):
+            return adx, ady, px, py
+        # Retry once via SetCursorPos (different path), then verify.
+        self._attach_input_desktop()
+        self._ctypes.set_last_error(0)
+        ok = bool(self._user32.SetCursorPos(px, py))
+        if not ok:
+            self.last_win_error = self._ctypes.get_last_error()
+        if ok and self._cursor_near(px, py):
+            log_event("input_fallback",
+                      f"SetCursorPos({px},{py}) after absolute move "
+                      f"sent={sent} win_error={self.last_win_error}")
+            return adx, ady, px, py
+        pos = self.cursor_pos()
+        self._log_input(kind, fx, fy, px, py, "cursor_mismatch",
+                        f"cursor={pos} sent={sent} "
+                        f"win_error={self.last_win_error}")
+        raise InputBlocked(
+            "cursor_mismatch",
+            f"cursor did not reach ({px},{py}); it is at {pos} "
+            f"(absolute move sent={sent}, "
+            f"GetLastError={self.last_win_error})",
+            foreground=self.foreground_info())
+
     def move_to(self, fx, fy):
         if not self.available:
             return
         self._check_blocked()
-        w, h = self.screen_size()
-        x = int(max(0.0, min(1.0, fx)) * (w - 1))
-        y = int(max(0.0, min(1.0, fy)) * (h - 1))
-        self._attach_input_desktop()
-        self._ctypes.set_last_error(0)
-        if not self._user32.SetCursorPos(x, y):
-            self.last_win_error = self._ctypes.get_last_error()
-            raise InputBlocked(
-                "set_cursor_failed",
-                f"SetCursorPos({x},{y}) refused "
-                f"GetLastError={self.last_win_error}",
-                foreground=self.foreground_info())
+        self._move_abs_verified(fx, fy)
 
     def move_by(self, fdx, fdy):
         if not self.available:
             return
         self._check_blocked()
         w, h = self.screen_size()
-        pt = self._POINT()
-        self._user32.GetCursorPos(self._ctypes.byref(pt))
-        x = int(max(0, min(w - 1, pt.x + fdx * w)))
-        y = int(max(0, min(h - 1, pt.y + fdy * h)))
-        self._attach_input_desktop()
-        self._ctypes.set_last_error(0)
-        if not self._user32.SetCursorPos(x, y):
-            self.last_win_error = self._ctypes.get_last_error()
-            raise InputBlocked(
-                "set_cursor_failed",
-                f"SetCursorPos({x},{y}) refused "
-                f"GetLastError={self.last_win_error}",
-                foreground=self.foreground_info())
+        pos = self.cursor_pos() or (0, 0)
+        fx = max(0.0, min(1.0, (pos[0] + fdx * w) / max(1, w - 1)))
+        fy = max(0.0, min(1.0, (pos[1] + fdy * h) / max(1, h - 1)))
+        self._move_abs_verified(fx, fy)
 
     def click(self, fx=None, fy=None, button="left", double=False):
         if not self.available:
-            return
+            return {"ok": False, "reason": "not_windows"}
         self._check_blocked()
-        if fx is not None and fy is not None:
-            self.move_to(fx, fy)
-            time.sleep(0.03)
         down, up = (0x0002, 0x0004) if button == "left" else (0x0008, 0x0010)
-        for _ in range(2 if double else 1):
-            self._mouse(down)
-            # 0.3.4: down/up with no gap can be missed by some apps
-            # (select never registers). 60ms hold, then 70ms between
-            # the two clicks of a double — down-to-down ~130ms, well
-            # inside Windows' 500ms double-click window.
-            time.sleep(0.06)
-            self._mouse(up)
-            time.sleep(0.07)
+        move_flags = (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+                      | MOUSEEVENTF_VIRTUALDESK)
+        adx = ady = px = py = None
+        if fx is not None and fy is not None:
+            # Verify BEFORE pressing: never click the wrong window.
+            adx, ady, px, py = self._move_abs_verified(fx, fy, "click")
+            time.sleep(0.03)
+        try:
+            for _ in range(2 if double else 1):
+                if adx is not None:
+                    # Move rides in the same batch as down/up, so the
+                    # press lands on the target even if the cursor
+                    # drifted between verify and press.
+                    sent = self._send_batch([
+                        self._mouse_input(move_flags, 0, adx, ady),
+                        self._mouse_input(down, 0, adx, ady)])
+                    if sent != 2:
+                        raise InputBlocked(
+                            "send_input_failed",
+                            f"click down batch sent {sent}/2 "
+                            f"GetLastError={self.last_win_error}",
+                            foreground=self.foreground_info())
+                else:
+                    self._mouse(down)
+                # 0.3.4: 60ms hold (no-gap down/up missed by some
+                # apps), 70ms between double clicks (~130ms
+                # down-to-down, inside Windows' 500ms window).
+                time.sleep(0.06)
+                if adx is not None:
+                    sent = self._send_batch([
+                        self._mouse_input(move_flags, 0, adx, ady),
+                        self._mouse_input(up, 0, adx, ady)])
+                    if sent != 2:
+                        raise InputBlocked(
+                            "send_input_failed",
+                            f"click up batch sent {sent}/2 "
+                            f"GetLastError={self.last_win_error}",
+                            foreground=self.foreground_info())
+                else:
+                    self._mouse(up)
+                time.sleep(0.07)
+        except InputBlocked:
+            if fx is not None and fy is not None:
+                self._log_input("click", fx, fy, px, py, "failed",
+                                f"button={button} double={double}")
+            raise
+        if fx is not None and fy is not None:
+            self._log_input("click", fx, fy, px, py, "ok",
+                            f"button={button} double={double}")
+        return {"ok": True, "x": fx, "y": fy, "px": px, "py": py,
+                "button": button, "double": bool(double)}
 
     def mouse_button(self, action, button="left"):
         if not self.available:
@@ -808,14 +973,33 @@ class InputInjector:
 
     def scroll(self, delta, fx=None, fy=None):
         if not self.available:
-            return
+            return {"ok": False, "reason": "not_windows"}
         self._check_blocked()
-        # 0.3.3: wheel goes to the window under the CURSOR, so move to
-        # the finger/cursor point first — otherwise a cursor parked on
-        # the taskbar/desktop made phone drag-scroll do nothing.
+        # 0.3.3: wheel goes to the window under the CURSOR, so move
+        # to the finger point first. 0.3.5: that move is absolute +
+        # cursor-verified and rides in the wheel batch; a dropped
+        # wheel raises instead of answering ok (silent dead scroll).
+        move_flags = (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+                      | MOUSEEVENTF_VIRTUALDESK)
         if fx is not None and fy is not None:
-            self.move_to(fx, fy)
-        self._mouse(0x0800, delta)
+            adx, ady, px, py = self._move_abs_verified(fx, fy, "scroll")
+            sent = self._send_batch([
+                self._mouse_input(move_flags, 0, adx, ady),
+                self._mouse_input(MOUSEEVENTF_WHEEL, delta, adx, ady)])
+            if sent != 2:
+                self._log_input("scroll", fx, fy, px, py, "failed",
+                                f"delta={delta} sent={sent}/2")
+                raise InputBlocked(
+                    "send_input_failed",
+                    f"scroll batch sent {sent}/2 "
+                    f"GetLastError={self.last_win_error}",
+                    foreground=self.foreground_info())
+            self._log_input("scroll", fx, fy, px, py, "ok",
+                            f"delta={delta}")
+            return {"ok": True, "x": fx, "y": fy, "px": px, "py": py,
+                    "delta": delta}
+        self._mouse(MOUSEEVENTF_WHEEL, delta)
+        return {"ok": True, "delta": delta}
 
     def press(self, combo):
         if not self.available:
@@ -2340,7 +2524,7 @@ class RemoteServer:
                         return self._send(200, result)
                     elif url.path == "/api/click":
                         x, y = data.get("x"), data.get("y")
-                        run_input(lambda: inj.click(
+                        result = run_input(lambda: inj.click(
                             None if x is None else float(x),
                             None if y is None else float(y),
                             "right" if data.get("button") == "right" else "left",
@@ -2359,7 +2543,7 @@ class RemoteServer:
                         n = max(1, min(10, int(data.get("n", 3))))
                         delta = 120 * n * (1 if int(data.get("d", 1)) > 0 else -1)
                         sx, sy = data.get("x"), data.get("y")
-                        run_input(lambda: inj.scroll(
+                        result = run_input(lambda: inj.scroll(
                             delta,
                             None if sx is None else float(sx),
                             None if sy is None else float(sy)), priority=2)
@@ -2395,6 +2579,9 @@ class RemoteServer:
                     })
                 except (TypeError, ValueError):
                     return self._send(400, {"error": "bad request"})
+                if url.path in ("/api/click", "/api/scroll") and \
+                        isinstance(locals().get("result"), dict):
+                    return self._send(200, {"ok": True, **result})
                 return self._send(200, {"ok": True})
 
             def _upload(self, url):
