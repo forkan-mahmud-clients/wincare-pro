@@ -801,10 +801,15 @@ class InputInjector:
         down, up = (0x0002, 0x0004) if button == "left" else (0x0008, 0x0010)
         self._mouse(down if action == "down" else up)
 
-    def scroll(self, delta):
+    def scroll(self, delta, fx=None, fy=None):
         if not self.available:
             return
         self._check_blocked()
+        # 0.3.3: wheel goes to the window under the CURSOR, so move to
+        # the finger/cursor point first — otherwise a cursor parked on
+        # the taskbar/desktop made phone drag-scroll do nothing.
+        if fx is not None and fy is not None:
+            self.move_to(fx, fy)
         self._mouse(0x0800, delta)
 
     def press(self, combo):
@@ -2348,7 +2353,11 @@ class RemoteServer:
                     elif url.path == "/api/scroll":
                         n = max(1, min(10, int(data.get("n", 3))))
                         delta = 120 * n * (1 if int(data.get("d", 1)) > 0 else -1)
-                        run_input(lambda: inj.scroll(delta), priority=2)
+                        sx, sy = data.get("x"), data.get("y")
+                        run_input(lambda: inj.scroll(
+                            delta,
+                            None if sx is None else float(sx),
+                            None if sy is None else float(sy)), priority=2)
                     elif url.path == "/api/key":
                         run_input(lambda: inj.press(str(data.get("key", ""))), priority=0)
                     elif url.path == "/api/type":

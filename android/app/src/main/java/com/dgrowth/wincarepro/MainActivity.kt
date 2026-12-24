@@ -88,7 +88,7 @@ class MainActivity : Activity() {
         private val RED = Color.parseColor("#DC2626")
         private val MUTED = Color.parseColor("#B9C7E8")
         private const val PREFS = "wincare"
-        const val APP_VERSION = "0.3.2"
+        const val APP_VERSION = "0.3.3"
     }
 
     private lateinit var prefs: SharedPreferences
@@ -444,7 +444,7 @@ class MainActivity : Activity() {
         }
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.3.2 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.3.3 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -916,6 +916,15 @@ class MainActivity : Activity() {
         send("/api/click", JSONObject().put("x", x).put("y", y)
             .put("button", buttonName).put("double", double), "Click")
 
+    /** 0.3.3: scroll AT a point. Windows sends the wheel to the window
+     *  under the cursor; without x,y the cursor stayed wherever the
+     *  last tap left it (taskbar/desktop), so drag-scroll looked dead. */
+    private fun scrollAt(x: Double, y: Double, d: Int, n: Int) =
+        send("/api/scroll", JSONObject().put("d", d).put("n", n)
+            .put("x", x).put("y", y), "Scroll")
+
+    private fun scrollAtCursor(d: Int, n: Int) = scrollAt(fsCursorX, fsCursorY, d, n)
+
     // ---------- control screen ----------
     private fun showControl() {
         aboutOpen = false
@@ -963,8 +972,8 @@ class MainActivity : Activity() {
                 send("/api/click", JSONObject().put("button", "right").put("double", false), "Right-click") },
             button("Double-click", CARD2) {
                 send("/api/click", JSONObject().put("button", "left").put("double", true), "Double-click") },
-            button("⬆ Scroll", CARD2) { send("/api/scroll", JSONObject().put("d", 1).put("n", 3), "Scroll") },
-            button("⬇ Scroll", CARD2) { send("/api/scroll", JSONObject().put("d", -1).put("n", 3), "Scroll") }
+            button("⬆ Scroll", CARD2) { scrollAtCursor(1, 3) },
+            button("⬇ Scroll", CARD2) { scrollAtCursor(-1, 3) }
         ), lp(top = 10))
         root.addView(screenCard, lp(top = 14))
 
@@ -1054,7 +1063,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.3.2 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.3.3 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -1264,8 +1273,8 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("fs_trackpad", fsTrackpad).apply()
             modeBtn.text = if (fsTrackpad) "🖱" else "👆"
             toast(if (fsTrackpad)
-                "Trackpad: drag moves cursor · tap = click at cursor"
-            else "Direct: tap where you want to click", true)
+                "Trackpad 🖱: drag = cursor নাড়ানো · scroll = দুই আঙুল drag বা ⬆⬇ বাটন"
+            else "Direct 👆: tap = click · এক আঙুল drag = scroll", true)
             fsOverlay?.invalidate()
         }
         bar.addView(modeBtn)
@@ -1281,6 +1290,9 @@ class MainActivity : Activity() {
                 fsPanY = FullscreenMath.panForTap(p?.second ?: iv.height / 2f, iv.height, fsScale)
             } else { fsPanX = 0f; fsPanY = 0f }
             applyFsTransform()
+            toast(if (FullscreenMath.isZoomed(fsScale))
+                "Zoom ON: drag = pan · 🔍 আবার চাপলে zoom বন্ধ, drag-scroll ফিরবে"
+            else "Zoom OFF: এক আঙুল drag = scroll", true)
         })
         lateinit var fitBtn: Button
         fitBtn = fsBtn(fsModeIcon(),
@@ -1313,8 +1325,8 @@ class MainActivity : Activity() {
         bar.addView(qualityBtn)
         bar.addView(fsBtn("⋮", "Right-click") {
             clickAt(fsCursorX, fsCursorY, "right") })
-        bar.addView(fsBtn("⬆", "Scroll up") { send("/api/scroll", JSONObject().put("d", 1).put("n", 3), "Scroll") })
-        bar.addView(fsBtn("⬇", "Scroll down") { send("/api/scroll", JSONObject().put("d", -1).put("n", 3), "Scroll") })
+        bar.addView(fsBtn("⬆", "Scroll up") { scrollAtCursor(1, 3) })
+        bar.addView(fsBtn("⬇", "Scroll down") { scrollAtCursor(-1, 3) })
         // Close app (0.3.2): Alt+F4 closes the PC's front app. Labelled
         // "Close" in orange, wider than the icon buttons, so it can never
         // be mistaken for the red ✕ fullscreen-exit below it. No confirm,
@@ -1419,8 +1431,8 @@ class MainActivity : Activity() {
 
         setContentView(frame)
         toast(if (fsTrackpad)
-            "Full screen · tap = click · double-tap = app open · drag = move cursor · hold = right-click · ⏻ Close বাটন = app বন্ধ"
-            else "Full screen · tap = click · double-tap = app open · drag = scroll · hold = right-click · pinch = zoom · ⏻ Close বাটন = app বন্ধ", true)
+            "Full screen 🖱 Trackpad · tap = click · double-tap = app open · drag = cursor · scroll = দুই আঙুল drag / ⬆⬇ · hold = right-click · ⏻ Close = app বন্ধ"
+            else "Full screen 👆 Direct · tap = click · double-tap = app open · এক আঙুল drag = scroll · hold = right-click · pinch = zoom (zoom-এ drag = pan, 🔍 আবার চাপলে scroll ফিরবে) · ⏻ Close = app বন্ধ", true)
     }
 
     private fun closeFullscreen() {
@@ -1567,7 +1579,10 @@ class MainActivity : Activity() {
                             while (abs(scrollAccum) >= step) {
                                 // fingers move down -> content scrolls up (d=1), and vice versa
                                 val d = if (scrollAccum > 0) 1 else -1
-                                send("/api/scroll", JSONObject().put("d", d).put("n", 2), "Scroll")
+                                // Trackpad: scroll at cursor; direct: at fingers.
+                                if (fullscreen && fsTrackpad) scrollAtCursor(d, 2)
+                                else fracXY((e.getX(0) + e.getX(1)) / 2f, cy)
+                                    ?.let { (x, y) -> fsCursorX = x; fsCursorY = y; scrollAt(x, y, d, 2) }
                                 scrollAccum -= step * d
                             }
                         }
@@ -1622,9 +1637,9 @@ class MainActivity : Activity() {
                                 val (steps, rest) = FullscreenMath.scrollSteps(
                                     scrollAccum, dp(28).toFloat())
                                 scrollAccum = rest
-                                if (steps != 0) send("/api/scroll",
-                                    JSONObject().put("d", if (steps > 0) 1 else -1)
-                                        .put("n", abs(steps) * 2), "Scroll")
+                                if (steps != 0) fracXY(e.x, e.y)?.let { (x, y) ->
+                                    fsCursorX = x; fsCursorY = y
+                                    scrollAt(x, y, if (steps > 0) 1 else -1, abs(steps) * 2) }
                             }
                         }
                     }
@@ -1641,6 +1656,9 @@ class MainActivity : Activity() {
                             // Momentum: keep scrolling with decaying speed.
                             var vel = scrollVel
                             var accum = scrollAccum
+                            val flingPoint = fracXY(e.x, e.y)
+                            val flingX = flingPoint?.first ?: fsCursorX
+                            val flingY = flingPoint?.second ?: fsCursorY
                             lateinit var fling: Runnable
                             fling = Runnable {
                                 vel = FullscreenMath.flingDecay(vel)
@@ -1649,9 +1667,8 @@ class MainActivity : Activity() {
                                     val (steps, rest) = FullscreenMath.scrollSteps(
                                         accum, dp(28).toFloat())
                                     accum = rest
-                                    if (steps != 0) send("/api/scroll",
-                                        JSONObject().put("d", if (steps > 0) 1 else -1)
-                                            .put("n", abs(steps) * 2), "Scroll")
+                                    if (steps != 0) scrollAt(flingX, flingY,
+                                        if (steps > 0) 1 else -1, abs(steps) * 2)
                                     flingRunnable = fling
                                     ui.postDelayed(fling, 16)
                                 } else flingRunnable = null
@@ -2562,7 +2579,7 @@ class MainActivity : Activity() {
         // Copyable text is never empty: before/without a fetch it
         // already holds a header (+ the error), so the buttons
         // below always have something real to copy/share.
-        var logText = "WinCare Pro 0.3.2 connection log — $host:$port" +
+        var logText = "WinCare Pro 0.3.3 connection log — $host:$port" +
             if (pcHostname.isNotEmpty()) " ($pcHostname)" else ""
         var loading = false
 
@@ -2603,7 +2620,7 @@ class MainActivity : Activity() {
                 loading = true
                 status.text = "⏳ Log লোড হচ্ছে…"
                 ioExec.execute {
-                    val headerLine = "WinCare Pro 0.3.2 connection log — $host:$port" +
+                    val headerLine = "WinCare Pro 0.3.3 connection log — $host:$port" +
                         if (pcHostname.isNotEmpty()) " ($pcHostname)" else ""
                     var statusMsg: String
                     var bodyText: String
@@ -2619,7 +2636,7 @@ class MainActivity : Activity() {
                             }
                             if (lines.isEmpty()) {
                                 statusMsg = "⚠ PC সাড়া দিয়েছে, কিন্তু log খালি। " +
-                                    "PC-তে WinCare 0.3.2 চালু করে আবার Refresh চাপুন।"
+                                    "PC-তে WinCare 0.3.3 চালু করে আবার Refresh চাপুন।"
                                 bodyText = headerLine + "\n(Log খালি — PC থেকে কোনো ঘটনা আসেনি।)"
                             } else {
                                 // API is newest-first; read oldest-first.
@@ -3146,7 +3163,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.3.2", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.3.3", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -3248,7 +3265,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.3.2 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.3.3 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }
