@@ -370,7 +370,7 @@ class GuaranteedListeningTests(unittest.TestCase):
 
     def test_version_is_023(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.5")
+        self.assertEqual(__version__, "0.3.6")
 
 
 if __name__ == "__main__":

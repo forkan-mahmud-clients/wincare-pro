@@ -88,7 +88,7 @@ class MainActivity : Activity() {
         private val RED = Color.parseColor("#DC2626")
         private val MUTED = Color.parseColor("#B9C7E8")
         private const val PREFS = "wincare"
-        const val APP_VERSION = "0.3.5"
+        const val APP_VERSION = "0.3.6"
     }
 
     private lateinit var prefs: SharedPreferences
@@ -146,7 +146,7 @@ class MainActivity : Activity() {
     @Volatile private var lastRediscoveryMs = 0L
     @Volatile private var rediscovering = false
     @Volatile private var lastInputBlockedToastAt = 0L
-    @Volatile private var lastScrollToastAt = 0L  // 0.3.5 scroll-fail throttle
+    @Volatile private var lastScrollToastAt = 0L  // 0.3.6 scroll-fail throttle
     @Volatile private var pcVersion = ""
     @Volatile private var installMode = false
     @Volatile private var installerName = ""
@@ -445,7 +445,7 @@ class MainActivity : Activity() {
         }
         root.addView(c, lp(top = 16))
         root.addView(button("About WinCare Pro", CARD2) { showAbout { showPairing() } }, lp(top = 14))
-        root.addView(text("WinCare Pro 0.3.5 · Free — no license, no activation, all features unlocked.",
+        root.addView(text("WinCare Pro 0.3.6 · Free — no license, no activation, all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         return root
     }
@@ -1085,7 +1085,7 @@ class MainActivity : Activity() {
                     .show()
             }
         ), lp(top = 14))
-        root.addView(text("WinCare Pro 0.3.5 · Free for everyone — all features unlocked.",
+        root.addView(text("WinCare Pro 0.3.6 · Free for everyone — all features unlocked.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
 
         setContentView(scrollRoot(root))
@@ -2607,7 +2607,7 @@ class MainActivity : Activity() {
         // Copyable text is never empty: before/without a fetch it
         // already holds a header (+ the error), so the buttons
         // below always have something real to copy/share.
-        var logText = "WinCare Pro 0.3.5 connection log — $host:$port" +
+        var logText = "WinCare Pro 0.3.6 connection log — $host:$port" +
             if (pcHostname.isNotEmpty()) " ($pcHostname)" else ""
         var loading = false
 
@@ -2648,7 +2648,7 @@ class MainActivity : Activity() {
                 loading = true
                 status.text = "⏳ Log লোড হচ্ছে…"
                 ioExec.execute {
-                    val headerLine = "WinCare Pro 0.3.5 connection log — $host:$port" +
+                    val headerLine = "WinCare Pro 0.3.6 connection log — $host:$port" +
                         if (pcHostname.isNotEmpty()) " ($pcHostname)" else ""
                     var statusMsg: String
                     var bodyText: String
@@ -2664,7 +2664,7 @@ class MainActivity : Activity() {
                             }
                             if (lines.isEmpty()) {
                                 statusMsg = "⚠ PC সাড়া দিয়েছে, কিন্তু log খালি। " +
-                                    "PC-তে WinCare 0.3.5 চালু করে আবার Refresh চাপুন।"
+                                    "PC-তে WinCare 0.3.6 চালু করে আবার Refresh চাপুন।"
                                 bodyText = headerLine + "\n(Log খালি — PC থেকে কোনো ঘটনা আসেনি।)"
                             } else {
                                 // API is newest-first; read oldest-first.
@@ -3191,7 +3191,7 @@ class MainActivity : Activity() {
         }, lp(top = 8))
         root.addView(c, lp(bottom = 12))
         val about = card()
-        about.addView(text("WinCare Pro 0.3.5", 16f, true), lp(bottom = 6))
+        about.addView(text("WinCare Pro 0.3.6", 16f, true), lp(bottom = 6))
         about.addView(text("Free for everyone — no license, no activation, all features unlocked. " +
             "Updates install over the old version and keep your pairing and settings.",
             14f, false, MUTED))
@@ -3293,7 +3293,7 @@ class MainActivity : Activity() {
         root.addView(touch, lp(bottom = 14))
 
         root.addView(button("← Back", BLUE) { back() })
-        root.addView(text("WinCare Pro 0.3.5 · Free for everyone — no license, no activation.",
+        root.addView(text("WinCare Pro 0.3.6 · Free for everyone — no license, no activation.",
             12f, false, MUTED, Gravity.CENTER), lp(top = 14))
         if (desktopActive) openWindow("About", "ℹ️", root) else setContentView(scrollRoot(root))
     }

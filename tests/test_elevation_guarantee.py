@@ -194,10 +194,10 @@ class ElevationGuaranteeTests(unittest.TestCase):
 
     def test_version(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.5")
+        self.assertEqual(__version__, "0.3.6")
         build = (ROOT / "android/build.sh").read_text()
-        self.assertIn('VERSION_NAME="0.3.5"', build)
-        self.assertIn("VERSION_CODE=27", build)
+        self.assertIn('VERSION_NAME="0.3.6"', build)
+        self.assertIn("VERSION_CODE=28", build)
 
 
 if __name__ == "__main__":

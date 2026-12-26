@@ -50,6 +50,7 @@ from . import __version__
 from . import file_transfer as ft
 from .connlog import log_event, recent_events
 from .discovery import DiscoveryResponder
+from .input_helper import HelperError, MediumInputHelper, choose_input_paths
 from .pairing import PairingManager
 from .storage import log_activity, pc_id
 from .windows_api import IS_WINDOWS, close_process, system_info, top_processes
@@ -85,11 +86,14 @@ class InputBlocked(Exception):
     """
 
     def __init__(self, reason: str, detail: str = "",
-                 foreground: dict | None = None):
+                 foreground: dict | None = None, win_error: int = 0,
+                 retry_safe: bool = True):
         super().__init__(detail or reason)
         self.reason = reason
         self.detail = detail
         self.foreground = foreground or {}
+        self.win_error = int(win_error or 0)
+        self.retry_safe = retry_safe
 
 
 # Windows mandatory integrity RIDs (last sub-authority of the
@@ -359,7 +363,7 @@ def secure_desktop_active(desktop: str | None = None) -> bool:
     return desktop is not None and desktop.lower() != "default"
 
 
-# MOUSEEVENTF flags for absolute injection (0.3.5).
+# MOUSEEVENTF flags for absolute injection (0.3.6).
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_ABSOLUTE = 0x8000
 MOUSEEVENTF_VIRTUALDESK = 0x4000
@@ -417,8 +421,11 @@ class InputInjector:
           "z": 0x5A, "d": 0x44, "l": 0x4C, "w": 0x57, "t": 0x54, "f4": 0x73}
     EXT = {0x25, 0x26, 0x27, 0x28, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x5B}
 
-    def __init__(self) -> None:
+    def __init__(self, force_local: bool = False) -> None:
         self.available = IS_WINDOWS
+        self.force_local = force_local
+        self._helper = None
+        self._preferred_path = None
         self._self_elevated: bool | None = None
         self._self_token: dict | None = None
         self._last_integrity_sig = ""
@@ -715,10 +722,12 @@ class InputInjector:
             # Attach only ever lands on the Default desktop:
             # attach_thread_to_input_desktop refuses the secure
             # (Winlogon) desktop by name, always.
-            diag["attached"] = attach_thread_to_input_desktop()
-            if not diag["attached"]:
-                diag["error"] = ctypes.get_last_error()
-            diag["desktop"] = input_desktop_name()
+            d = attach_thread_to_input_desktop_diag()
+            diag["attached"] = d["attached"]
+            diag["error"] = d["error"]
+            diag["desktop"] = d["input_desktop"]
+            diag["thread_desktop"] = d["thread_desktop"]
+            diag["action"] = d["action"]
         except Exception as exc:
             diag["attached"] = False
             diag["error"] = str(exc)[:80]
@@ -729,6 +738,9 @@ class InputInjector:
                       f"session={diag['session']} "
                       f"console={diag['console_session']} "
                       f"attached={diag['attached']} "
+                      f"action={diag.get('action')} "
+                      f"thread_desktop={diag.get('thread_desktop')} "
+                      f"input_desktop={diag.get('desktop')} "
                       f"error={diag['error']}")
         return diag
 
@@ -743,7 +755,7 @@ class InputInjector:
     def _send_batch(self, inputs) -> int:
         """SendInput an array of INPUTs; returns how many landed.
 
-        0.3.5: move+down / move+up / move+wheel go as ONE batch with
+        0.3.6: move+down / move+up / move+wheel go as ONE batch with
         absolute coordinates, so the button can never fire at a stale
         cursor position if a separate SetCursorPos was refused or
         DPI-scaled. Partial count = failure the caller must surface.
@@ -764,7 +776,7 @@ class InputInjector:
         return inp
 
     def _log_input(self, kind, fx, fy, px, py, result, extra=""):
-        """Connlog every click, scroll rate-limited to 1/s (0.3.5):
+        """Connlog every click, scroll rate-limited to 1/s (0.3.6):
         coordinates + result, so the next report is evidence."""
         if kind == "scroll":
             now = time.monotonic()
@@ -791,7 +803,7 @@ class InputInjector:
             f"fg={info.get('process') or '?'} "
             f"({info.get('integrity_level')}) "
             f"self=({info.get('self_integrity_level')})",
-            foreground=info)
+            foreground=info, win_error=err)
 
     def _key(self, vk=0, scan=0, flags=0) -> None:
         inp = self._INPUT(type=1)
@@ -853,7 +865,7 @@ class InputInjector:
     def _move_abs_verified(self, fx, fy, kind="move"):
         """Absolute-move the cursor to (fx, fy) and PROVE it landed.
 
-        0.3.5 root-cause fix: before, click = SetCursorPos (result
+        0.3.6 root-cause fix: before, click = SetCursorPos (result
         checked) then SendInput down/up at wherever the cursor was,
         with a mouse_event fallback whose result is unknowable — so
         a DPI-scaled/refused move or a dropped SendInput answered
@@ -891,13 +903,13 @@ class InputInjector:
             f"GetLastError={self.last_win_error})",
             foreground=self.foreground_info())
 
-    def move_to(self, fx, fy):
+    def _move_to_local(self, fx, fy):
         if not self.available:
             return
         self._check_blocked()
         self._move_abs_verified(fx, fy)
 
-    def move_by(self, fdx, fdy):
+    def _move_by_local(self, fdx, fdy):
         if not self.available:
             return
         self._check_blocked()
@@ -907,7 +919,7 @@ class InputInjector:
         fy = max(0.0, min(1.0, (pos[1] + fdy * h) / max(1, h - 1)))
         self._move_abs_verified(fx, fy)
 
-    def click(self, fx=None, fy=None, button="left", double=False):
+    def _click_local(self, fx=None, fy=None, button="left", double=False):
         if not self.available:
             return {"ok": False, "reason": "not_windows"}
         self._check_blocked()
@@ -933,7 +945,8 @@ class InputInjector:
                             "send_input_failed",
                             f"click down batch sent {sent}/2 "
                             f"GetLastError={self.last_win_error}",
-                            foreground=self.foreground_info())
+                            foreground=self.foreground_info(),
+                            win_error=self.last_win_error)
                 else:
                     self._mouse(down)
                 # 0.3.4: 60ms hold (no-gap down/up missed by some
@@ -949,7 +962,8 @@ class InputInjector:
                             "send_input_failed",
                             f"click up batch sent {sent}/2 "
                             f"GetLastError={self.last_win_error}",
-                            foreground=self.foreground_info())
+                            foreground=self.foreground_info(),
+                            win_error=self.last_win_error)
                 else:
                     self._mouse(up)
                 time.sleep(0.07)
@@ -964,19 +978,19 @@ class InputInjector:
         return {"ok": True, "x": fx, "y": fy, "px": px, "py": py,
                 "button": button, "double": bool(double)}
 
-    def mouse_button(self, action, button="left"):
+    def _mouse_button_local(self, action, button="left"):
         if not self.available:
             return
         self._check_blocked()
         down, up = (0x0002, 0x0004) if button == "left" else (0x0008, 0x0010)
         self._mouse(down if action == "down" else up)
 
-    def scroll(self, delta, fx=None, fy=None):
+    def _scroll_local(self, delta, fx=None, fy=None):
         if not self.available:
             return {"ok": False, "reason": "not_windows"}
         self._check_blocked()
         # 0.3.3: wheel goes to the window under the CURSOR, so move
-        # to the finger point first. 0.3.5: that move is absolute +
+        # to the finger point first. 0.3.6: that move is absolute +
         # cursor-verified and rides in the wheel batch; a dropped
         # wheel raises instead of answering ok (silent dead scroll).
         move_flags = (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
@@ -993,7 +1007,8 @@ class InputInjector:
                     "send_input_failed",
                     f"scroll batch sent {sent}/2 "
                     f"GetLastError={self.last_win_error}",
-                    foreground=self.foreground_info())
+                    foreground=self.foreground_info(),
+                    win_error=self.last_win_error)
             self._log_input("scroll", fx, fy, px, py, "ok",
                             f"delta={delta}")
             return {"ok": True, "x": fx, "y": fy, "px": px, "py": py,
@@ -1001,7 +1016,7 @@ class InputInjector:
         self._mouse(MOUSEEVENTF_WHEEL, delta)
         return {"ok": True, "delta": delta}
 
-    def press(self, combo):
+    def _press_local(self, combo):
         if not self.available:
             return
         self._check_blocked()
@@ -1012,13 +1027,13 @@ class InputInjector:
         for vk in reversed(vks):
             self._key(vk, 0, 2 | (1 if vk in self.EXT else 0))
 
-    def type_text(self, text):
+    def _type_text_local(self, text):
         if not self.available:
             return
         self._check_blocked()
         for ch in text[:500]:
             if ch == "\n":
-                self.press("enter")
+                self._press_local("enter")
                 continue
             data = ch.encode("utf-16-le")
             for i in range(0, len(data), 2):
@@ -1026,6 +1041,126 @@ class InputInjector:
                 self._key(0, code, 4)
                 self._key(0, code, 4 | 2)
             time.sleep(0.005)
+
+    # -- layered dispatch (0.3.6) ----------------------------------
+    def _execute_local(self, cmd):
+        op = cmd.get("op")
+        if op == "click":
+            return self._click_local(cmd.get("fx"), cmd.get("fy"),
+                                     cmd.get("button", "left"),
+                                     bool(cmd.get("double")))
+        if op == "scroll":
+            return self._scroll_local(int(cmd.get("delta", 0)),
+                                      cmd.get("fx"), cmd.get("fy"))
+        if op == "move_to":
+            self._move_to_local(cmd["fx"], cmd["fy"]); return {"ok": True}
+        if op == "move_by":
+            self._move_by_local(cmd["fdx"], cmd["fdy"]); return {"ok": True}
+        if op == "mouse_button":
+            self._mouse_button_local(cmd.get("action", "down"),
+                                     cmd.get("button", "left"))
+            return {"ok": True}
+        if op == "press":
+            self._press_local(cmd.get("combo", "")); return {"ok": True}
+        if op == "type":
+            self._type_text_local(cmd.get("text", "")); return {"ok": True}
+        raise InputBlocked("bad_input_command", f"unknown op {op!r}")
+
+    def _execute_fresh(self, cmd):
+        """Inject from a brand-new thread: it inherits the process
+        Default desktop, unlike the long-lived input worker thread
+        whose desktop may have been switched under it."""
+        box = {}
+        def run():
+            try:
+                box["result"] = self._execute_local(cmd)
+            except BaseException as exc:
+                box["error"] = exc
+        t = threading.Thread(target=run, daemon=True,
+                             name="wincare-input-fresh")
+        t.start(); t.join(5)
+        if t.is_alive():
+            raise InputBlocked("send_input_failed",
+                               "fresh-thread injection timed out")
+        if "error" in box:
+            raise box["error"]
+        return box.get("result") or {"ok": True}
+
+    def _execute_helper(self, cmd):
+        if self._helper is None:
+            self._helper = MediumInputHelper()
+        try:
+            return self._helper.execute(cmd)
+        except HelperError as exc:
+            raise InputBlocked("send_input_failed", exc.detail,
+                               foreground=self.foreground_info(),
+                               win_error=exc.win_error)
+
+    def close_helper(self):
+        if self._helper is not None:
+            self._helper.close()
+            self._helper = None
+
+    def _dispatch(self, cmd):
+        if self.force_local or not IS_WINDOWS:
+            return self._execute_local(cmd)
+        info = self.foreground_info()
+        paths = choose_input_paths(info.get("self_integrity_rid"),
+                                   info.get("integrity_rid"),
+                                   self._preferred_path)
+        last = None
+        for path in paths:
+            try:
+                if path == "direct":
+                    result = self._execute_local(cmd)
+                elif path == "fresh":
+                    result = self._execute_fresh(cmd)
+                else:
+                    result = self._execute_helper(cmd)
+            except InputBlocked as exc:
+                log_event("input_path",
+                          f"op={cmd.get('op')} path={path} "
+                          f"result=failed reason={exc.reason} "
+                          f"win_error={exc.win_error}")
+                last = exc
+                if exc.reason in ("secure_desktop",
+                                  "foreground_elevated") \
+                        or not exc.retry_safe:
+                    raise
+                continue
+            log_event("input_path",
+                      f"op={cmd.get('op')} path={path} result=ok "
+                      f"win_error=0")
+            if path != "direct":
+                self._preferred_path = path
+            if isinstance(result, dict):
+                result = dict(result, path=path)
+            return result
+        raise last
+
+    def move_to(self, fx, fy):
+        return self._dispatch({"op": "move_to", "fx": fx, "fy": fy})
+
+    def move_by(self, fdx, fdy):
+        return self._dispatch({"op": "move_by", "fdx": fdx, "fdy": fdy})
+
+    def click(self, fx=None, fy=None, button="left", double=False):
+        return self._dispatch({"op": "click", "fx": fx, "fy": fy,
+                               "button": button, "double": bool(double)})
+
+    def mouse_button(self, action, button="left"):
+        return self._dispatch({"op": "mouse_button", "action": action,
+                               "button": button})
+
+    def scroll(self, delta, fx=None, fy=None):
+        return self._dispatch({"op": "scroll", "delta": int(delta),
+                               "fx": fx, "fy": fy})
+
+    def press(self, combo):
+        return self._dispatch({"op": "press", "combo": combo})
+
+    def type_text(self, text):
+        return self._dispatch({"op": "type", "text": text})
 
 
 class InputWorker:
@@ -1274,33 +1409,47 @@ def _grab_gdi(Image):
 _DESKTOP_TLS = threading.local()
 
 
-def attach_thread_to_input_desktop() -> bool:
-    """Attach THIS thread to the Default input desktop (0.2.8).
+def _desktop_name(user32, handle):
+    from ctypes import wintypes
+    import ctypes
+    needed = wintypes.DWORD(0)
+    user32.GetUserObjectInformationW(handle, 2, None, 0,
+                                     ctypes.byref(needed))
+    if not needed.value:
+        return ""
+    buf = ctypes.create_unicode_buffer(needed.value // 2 + 1)
+    if user32.GetUserObjectInformationW(handle, 2, buf, needed.value,
+                                        ctypes.byref(needed)):
+        return buf.value or ""
+    return ""
 
-    Background/scheduled-task threads can sit on a non-input
-    desktop after UAC/install; SendInput then returns 0 even
-    though capture works. Re-attaching to Default fixes that.
 
-    Hard boundary: the secure desktop (Winlogon — UAC prompt /
-    lock screen) is NEVER attached to, captured or clicked,
-    by any token. The opened desktop's name is checked on the
-    same handle before SetThreadDesktop; anything that is not
-    "Default" is closed and refused, and callers fall back to
-    the honest secure_desktop pause (approve on the PC, or
-    launch the installer from the phone's Install app button
-    so no UAC screen appears at all). The desktop handle is
-    kept thread-locally (closing it under the thread can
-    detach it); a changed desktop replaces the cached handle.
+def attach_thread_to_input_desktop_diag() -> dict:
+    """Attach THIS thread to Default ONLY on a real mismatch.
+
+    0.3.6 audit: the old code compared desktop *handles* (a fresh
+    OpenInputDesktop handle never equals GetThreadDesktop's), so
+    it called SetThreadDesktop before every injection. That can
+    fail (thread already has windows/hooks) and leave the thread
+    on a non-input desktop, where SendInput returns 0 /
+    ERROR_ACCESS_DENIED — exactly the 2026-12-26 log (cursor
+    moved by SetCursorPos, every SendInput win_error=5).
+    Now: compare desktop NAMES; same name = no call at all.
+    Secure desktop (Winlogon) is never attached, by name check
+    on the opened handle before any SetThreadDesktop.
     """
+    diag = {"thread_desktop": None, "input_desktop": None,
+            "attached": False, "action": "none", "error": 0}
     if not IS_WINDOWS:
-        return False
+        return diag
     if consent_running():
-        return False
+        diag["action"] = "refused_consent"
+        return diag
     try:
         import ctypes
         from ctypes import wintypes
-
         user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         user32.OpenInputDesktop.argtypes = [wintypes.DWORD,
                                             wintypes.BOOL,
                                             wintypes.DWORD]
@@ -1315,41 +1464,46 @@ def attach_thread_to_input_desktop() -> bool:
             wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
             wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
         user32.GetUserObjectInformationW.restype = wintypes.BOOL
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetCurrentThreadId.restype = wintypes.DWORD
-        # DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS: enough to
-        # read the name and set the thread desktop on Default.
+        cur = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        diag["thread_desktop"] = _desktop_name(user32, cur) or None
         hdesk = user32.OpenInputDesktop(0, False, 0x0001 | 0x0002)
         if not hdesk:
-            return False
-        # Name check on THIS handle: only Default may attach.
-        needed = wintypes.DWORD(0)
-        user32.GetUserObjectInformationW(hdesk, 2, None, 0,
-                                         ctypes.byref(needed))
-        name = ""
-        if needed.value:
-            buf = ctypes.create_unicode_buffer(needed.value // 2 + 1)
-            if user32.GetUserObjectInformationW(
-                    hdesk, 2, buf, needed.value,
-                    ctypes.byref(needed)):
-                name = buf.value or ""
-        if name.lower() != "default":
+            diag["error"] = ctypes.get_last_error()
+            diag["action"] = "open_failed"
+            return diag
+        diag["input_desktop"] = _desktop_name(user32, hdesk) or None
+        if (diag["input_desktop"] or "").lower() != "default":
             user32.CloseDesktop(hdesk)
-            return False
-        cur = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
-        if cur == hdesk:
+            diag["action"] = "refused_non_default"
+            return diag
+        if (diag["thread_desktop"] or "").lower() == "default":
+            # Already on Default: SetThreadDesktop would be a
+            # needless, failable call. This is the normal case.
             user32.CloseDesktop(hdesk)
-            return True
+            diag["attached"] = True
+            diag["action"] = "already_default"
+            return diag
         if not user32.SetThreadDesktop(hdesk):
+            diag["error"] = ctypes.get_last_error()
+            diag["action"] = "set_failed"
             user32.CloseDesktop(hdesk)
-            return False
+            return diag
         old = getattr(_DESKTOP_TLS, "handle", None)
         _DESKTOP_TLS.handle = hdesk
         if old:
             user32.CloseDesktop(old)
-        return True
-    except Exception:
-        return False
+        diag["attached"] = True
+        diag["action"] = "attached"
+        return diag
+    except Exception as exc:
+        diag["action"] = "exception"
+        diag["error"] = str(exc)[:80]
+        return diag
+
+
+def attach_thread_to_input_desktop() -> bool:
+    return bool(attach_thread_to_input_desktop_diag()["attached"])
 
 
 def _grab_image(Image, ImageGrab):
@@ -2689,6 +2843,9 @@ class RemoteServer:
                 self.lan_ip_current = current
 
     def stop(self) -> None:
+        close = getattr(self.injector, 'close_helper', None)
+        if close:
+            close()
         self.discovery.stop()
         self.broker.stop()
         if self._httpd:
@@ -2696,3 +2853,45 @@ class RemoteServer:
             self._httpd.server_close()
             self._httpd = None
             self._thread = None
+
+
+def run_input_helper() -> int:
+    """--input-helper: medium-integrity injection child (0.3.6).
+
+    JSON lines on stdin/stdout only, no network. Executes with a
+    force-local injector so it can never spawn its own helper.
+    Exits on quit/EOF (parent death closes the pipe).
+    """
+    injector = InputInjector(force_local=True)
+    out = sys.stdout
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        if req.get("cmd") == "quit":
+            return 0
+        resp = {"id": req.get("id")}
+        try:
+            if req.get("cmd") == "ping":
+                tok = injector.self_token_info()
+                resp.update(ok=True, pid=os.getpid(),
+                            integrity_rid=tok.get("integrity_rid"))
+            elif req.get("cmd") == "input":
+                result = injector._execute_local(req.get("command") or {})
+                resp.update(ok=True, result=result)
+            else:
+                resp.update(ok=False, detail="unknown cmd", win_error=0)
+        except InputBlocked as exc:
+            resp.update(ok=False, detail=exc.detail or exc.reason,
+                        win_error=exc.win_error)
+        except Exception as exc:
+            resp.update(ok=False, detail=f"{type(exc).__name__}: {exc}",
+                        win_error=0)
+        out.write(json.dumps(resp) + "\n")
+        out.flush()
+    return 0
+

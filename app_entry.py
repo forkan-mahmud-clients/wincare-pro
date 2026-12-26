@@ -57,6 +57,9 @@ def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "--remote-server":
         from pccleaner.server_process import run_server
         return run_server()
+    if len(sys.argv) > 1 and sys.argv[1] == "--input-helper":
+        from pccleaner.remote_server import run_input_helper
+        return run_input_helper()
     if len(sys.argv) > 1 and sys.argv[1] == "--remote-watchdog":
         from pccleaner.server_process import run_watchdog
         return run_watchdog()

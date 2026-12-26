@@ -1,4 +1,4 @@
-"""0.3.5: click/scroll must land on the tapped point, never silently.
+"""0.3.6: click/scroll must land on the tapped point, never silently.
 
 User screenshot 2026-12-24 13:07: tap ripple on Hunter's "Google
 Search Lead" menu, menu never opens, scroll dead too, no toast.
@@ -24,6 +24,9 @@ def bare_injector():
     from pccleaner.remote_server import InputInjector
     inj = InputInjector.__new__(InputInjector)
     inj.available = True
+    inj.force_local = True
+    inj._helper = None
+    inj._preferred_path = None
     inj.last_win_error = 0
     inj._last_scroll_log_at = 0.0
     inj._check_blocked = lambda: None
@@ -38,12 +41,12 @@ def bare_injector():
 class AbsoluteCoordTest(unittest.TestCase):
     def test_version_035(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.5")
+        self.assertEqual(__version__, "0.3.6")
         build = (ROOT / "android/build.sh").read_text(encoding="utf-8")
-        self.assertIn('VERSION_NAME="0.3.5"', build)
-        self.assertIn("VERSION_CODE=27", build)
-        self.assertIn('APP_VERSION = "0.3.5"', MAIN)
-        self.assertIn('#define AppVersion "0.3.5"',
+        self.assertIn('VERSION_NAME="0.3.6"', build)
+        self.assertIn("VERSION_CODE=28", build)
+        self.assertIn('APP_VERSION = "0.3.6"', MAIN)
+        self.assertIn('#define AppVersion "0.3.6"',
                       (ROOT / "installer/WinCarePro.iss").read_text(
                           encoding="utf-8"))
 

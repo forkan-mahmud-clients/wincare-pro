@@ -20,12 +20,12 @@ SERVER = (ROOT / "src/pccleaner/remote_server.py").read_text(
 class OneTapClickTest(unittest.TestCase):
     def test_version_035(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.5")
+        self.assertEqual(__version__, "0.3.6")
         build = (ROOT / "android/build.sh").read_text(encoding="utf-8")
-        self.assertIn('VERSION_NAME="0.3.5"', build)
-        self.assertIn("VERSION_CODE=27", build)
-        self.assertIn('APP_VERSION = "0.3.5"', MAIN)
-        self.assertIn('#define AppVersion "0.3.5"',
+        self.assertIn('VERSION_NAME="0.3.6"', build)
+        self.assertIn("VERSION_CODE=28", build)
+        self.assertIn('APP_VERSION = "0.3.6"', MAIN)
+        self.assertIn('#define AppVersion "0.3.6"',
                       (ROOT / "installer/WinCarePro.iss").read_text(
                           encoding="utf-8"))
 
@@ -50,7 +50,7 @@ class OneTapClickTest(unittest.TestCase):
         self.assertIn('if (label == "Click")', MAIN)
 
     def test_server_click_holds_down(self):
-        body = SERVER.split("def click(self", 1)[1][:2600]
+        body = SERVER.split("def _click_local(self", 1)[1][:2600]
         self.assertLess(body.index("_mouse_input(down"),
                         body.index("time.sleep(0.06)"))
         self.assertLess(body.index("time.sleep(0.06)"),
@@ -65,6 +65,9 @@ class OneTapClickTest(unittest.TestCase):
         from pccleaner.remote_server import InputInjector
         inj = InputInjector.__new__(InputInjector)
         inj.available = True
+        inj.force_local = True
+        inj._helper = None
+        inj._preferred_path = None
         inj._check_blocked = lambda: None
         inj._move_abs_verified = lambda fx, fy, kind="move": (1, 2, 3, 4)
         inj._log_input = lambda *a, **k: None

@@ -19,12 +19,12 @@ SERVER = (ROOT / "src/pccleaner/remote_server.py").read_text(
 class ScrollAtPointTest(unittest.TestCase):
     def test_version_035(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.5")
+        self.assertEqual(__version__, "0.3.6")
         build = (ROOT / "android/build.sh").read_text(encoding="utf-8")
-        self.assertIn('VERSION_NAME="0.3.5"', build)
-        self.assertIn("VERSION_CODE=27", build)
-        self.assertIn('APP_VERSION = "0.3.5"', MAIN)
-        self.assertIn('#define AppVersion "0.3.5"',
+        self.assertIn('VERSION_NAME="0.3.6"', build)
+        self.assertIn("VERSION_CODE=28", build)
+        self.assertIn('APP_VERSION = "0.3.6"', MAIN)
+        self.assertIn('#define AppVersion "0.3.6"',
                       (ROOT / "installer/WinCarePro.iss").read_text(
                           encoding="utf-8"))
 
@@ -46,8 +46,8 @@ class ScrollAtPointTest(unittest.TestCase):
         self.assertGreaterEqual(MAIN.count("scrollAtCursor("), 5)
 
     def test_server_moves_before_wheel(self):
-        self.assertIn("def scroll(self, delta, fx=None, fy=None):", SERVER)
-        body = SERVER.split("def scroll(self, delta", 1)[1][:900]
+        self.assertIn("def _scroll_local(self, delta, fx=None, fy=None):", SERVER)
+        body = SERVER.split("def _scroll_local(self, delta", 1)[1][:900]
         self.assertLess(body.index("_move_abs_verified(fx, fy"),
                         body.index("MOUSEEVENTF_WHEEL"))
         self.assertIn('sx, sy = data.get("x"), data.get("y")', SERVER)

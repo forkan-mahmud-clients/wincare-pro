@@ -300,9 +300,10 @@ class NoServiceGuardTests(unittest.TestCase):
 
     def test_secure_desktop_never_attached(self):
         src = self.read("src/pccleaner/remote_server.py")
-        self.assertIn('if name.lower() != "default":', src)
-        self.assertIn("if consent_running():\n        return False",
+        self.assertIn('diag["input_desktop"] or "").lower() != "default"',
                       src)
+        self.assertIn("refused_non_default", src)
+        self.assertIn("refused_consent", src)
         self.assertIn("raise CaptureUnavailable(CAPTURE_SECURE)",
                       src)
 
@@ -344,10 +345,10 @@ class NoServiceGuardTests(unittest.TestCase):
 
     def test_version_still_031_code23(self):
         from pccleaner import __version__
-        self.assertEqual(__version__, "0.3.5")
+        self.assertEqual(__version__, "0.3.6")
         build = self.read("android/build.sh")
-        self.assertIn('VERSION_NAME="0.3.5"', build)
-        self.assertIn("VERSION_CODE=27", build)
+        self.assertIn('VERSION_NAME="0.3.6"', build)
+        self.assertIn("VERSION_CODE=28", build)
 
 
 if __name__ == "__main__":
